@@ -25,6 +25,34 @@ import { TRANSLATABLE_TYPES } from './block-types.js';
 import * as pdfjsLib from '../lib/vendor/pdfjs/pdf.min.mjs';
 
 const READER_RENDER_SCALE = 1.5;
+// 縮放範圍。下限 0.25：直立 iPad 自動縮到塞滿欄寬約 0.37–0.42（iPad mini 744 / iPad Pro 11 吋 834），
+// 原本的下限 0.5 會擋住，且使用者再按「−」會被夾回 0.5 反而變大
+const READER_ZOOM_MIN = 0.25;
+const READER_ZOOM_MAX = 2.0;
+
+/**
+ * 開檔自動縮放：直立視窗（高 > 寬）且 100% 時頁面放不下欄寬，回傳剛好塞滿欄寬的縮放比例；
+ * 其餘情況回 null（維持呼叫端給的縮放）。橫放與一般電腦視窗刻意不縮——100% 超出欄寬時照舊左右捲。
+ * fitLandscape（手機）：橫向也縮——手機橫向每欄只剩 ~400px，100% 只看得到頁面左半
+ *
+ * @param {{viewportWidth:number, viewportHeight:number, columnContentWidth:number, pageBaseWidth:number, fitLandscape?:boolean}} p
+ *   columnContentWidth = 欄寬扣掉左右 padding（兩欄取較窄的）；pageBaseWidth = 100% 時頁面 CSS 寬
+ * @returns {number|null}
+ */
+export function computeAutoFitZoom({ viewportWidth, viewportHeight, columnContentWidth, pageBaseWidth, fitLandscape = false }) {
+  if (!(viewportWidth > 0) || !(viewportHeight > 0) || !(columnContentWidth > 0) || !(pageBaseWidth > 0)) return null;
+  if (!fitLandscape && viewportHeight <= viewportWidth) return null;   // 橫放 / 一般電腦視窗
+  if (pageBaseWidth <= columnContentWidth) return null;      // 100% 放得下
+  // 無條件捨去到 0.01，確保縮完不會因四捨五入多出 1px 又出現水平捲動
+  const z = Math.floor((columnContentWidth / pageBaseWidth) * 100) / 100;
+  return Math.max(READER_ZOOM_MIN, Math.min(1, z));
+}
+
+// 欄內可放頁面的寬度（clientWidth 扣左右 padding）
+function columnContentWidth(col) {
+  const cs = getComputedStyle(col);
+  return col.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+}
 const SCROLL_SYNC_RESET_MS = 250;
 // review G5:lazy render 預載邊界(相對欄高)。可視區外 ±2 個欄高內先 render
 // (捲到時多半已就緒);離開此區釋放 canvas bitmap。Retina(DPR 2)下 A4 每
@@ -39,6 +67,16 @@ const READER_LAZY_MARGIN = '200%';
 // 同一欄 → 新舊譯文頁交錯混排；換檔情境舊輪還對已 close 的 pdfDoc 逐頁空燒。
 // 每次 renderReader 進場 bump，舊輪 loop 每頁開頭比對失配即自我終止。
 let _renderReaderGen = 0;
+// 換檔時由 index.js 的 releaseCurrentDoc 呼叫：骨架迴圈還在跑的那一輪作廢。
+// 只 bump 世代不夠——迴圈停在 `await getPage` 上，而原文 PDF 已被關閉，那個 promise 不會回來
+// （實測按下時已建 6 頁，20 秒後仍停在 7 頁），迴圈永遠走不到下一次世代比對；這一輪開的譯文
+// PDF 與已畫的 canvas bitmap 就沒有人釋放。所以另外給每一輪一個「作廢」promise，迴圈裡的
+// await 與它競速
+let _cancelCurrentRender = null;
+export function cancelPendingReaderRender() {
+  _renderReaderGen++;
+  if (_cancelCurrentRender) { _cancelCurrentRender(); _cancelCurrentRender = null; }
+}
 
 /**
  * 渲染雙頁並排閱讀器。
@@ -57,8 +95,13 @@ let _renderReaderGen = 0;
  */
 export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, originalCol, translatedCol, opts = {}) {
   const _myRenderGen = ++_renderReaderGen;   // G3：見 _renderReaderGen 註解
+  const CANCELLED = Symbol('cancelled');
+  const cancelled = new Promise((resolve) => { _cancelCurrentRender = () => resolve(CANCELLED); });
+  const orCancel = (p) => Promise.race([p, cancelled]);
   const { modelOverride, engine, glossary, extraPrompt = null, onFailedCountChange = () => {}, onFontFallback = null } = opts;
   let currentZoom = opts.initialZoom || 1.0;
+  // autoFit：使用者還沒手動調過縮放（index.js 判斷）→ 第一頁尺寸就位時套 computeAutoFitZoom
+  const { autoFit = false, fitLandscape = false, onZoomChange = null } = opts;
   let syncEnabled = opts.initialSyncEnabled !== false;
 
   originalCol.innerHTML = '';
@@ -82,10 +125,8 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
 
   async function regenerateTranslatedPdf() {
     if (destroyed) return;
-    if (translatedPdfDoc) {
-      try { await translatedPdfDoc.destroy(); } catch (_) { /* ignore */ }
-      translatedPdfDoc = null;
-    }
+    // 舊的譯文 PDF 留到新的開好才換掉。原本先銷毀再重建：重建要幾秒，這段空窗內捲進畫面的右欄頁
+    // 拿不到 PDF、畫不出來，重建完又只重繪「有重翻成功的頁」，那些頁就一直留白到捲出再捲回
     // 共用解析階段的 PDF.js doc：renderer 不再重新解析整份 PDF（§6.4）
     const built = await buildBilingualPdf(originalArrayBuffer, doc, { pdfDoc: originalPdfDoc });
     // zh-CN / ja / ko 需要遠端字型但抓不到 → 已退回內建 TC，讓 index.js 提示使用者
@@ -101,7 +142,15 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
       disableFontFace: true,
       password: '',
     });
-    translatedPdfDoc = await task.promise;
+    const next = await task.promise;
+    if (destroyed) { next.destroy().catch(() => {}); return; }
+    const prev = translatedPdfDoc;
+    translatedPdfDoc = next;
+    if (prev) {
+      // 還在畫舊 PDF 的那一頁先畫完再銷毀（之後排進來的都用新的）
+      try { await renderChain; } catch (_) { /* ignore */ }
+      try { await prev.destroy(); } catch (_) { /* ignore */ }
+    }
   }
 
   await regenerateTranslatedPdf();
@@ -141,6 +190,21 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
     });
   }
 
+  // 不看 inZone 的 render（全量 render hook、重翻後重繪右欄）也排進同一條 renderChain。
+  // 原本這兩個入口直接呼叫 renderPage：佇列裡正在畫同一頁時，後到的這次先把 canvas 尺寸
+  // 重設（清空畫到一半的內容、座標轉換歸零），接著 PDF.js 丟「Cannot use the same canvas
+  // during multiple render() operations」；先到的那次在被重設的 canvas 上畫完，整頁上下顛倒。
+  // force = 已 render 過也重畫（譯文 PDF 換新之後）；回傳的 promise 在這一頁處理完時 resolve
+  function enqueueRender(pageEl, force) {
+    const p = renderChain.then(() => {
+      const m = pageMeta.get(pageEl);
+      if (!m || (m.rendered && !force)) return undefined;
+      return renderPage(pageEl);
+    });
+    renderChain = p;
+    return p;
+  }
+
   const onZoneChange = (entries) => {
     for (const e of entries) {
       const meta = pageMeta.get(e.target);
@@ -161,21 +225,31 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
     root: translatedCol, rootMargin: `${READER_LAZY_MARGIN} 0px`,
   });
 
+  // 這一輪作廢（世代失配 / 換檔）：handle 不會 return，沒有人能幫忙 destroy，自己把開過的資源收掉
+  async function abandonRound() {
+    destroyed = true;
+    leftIO.disconnect();
+    rightIO.disconnect();
+    for (const [pageEl, meta] of pageMeta) {
+      meta.rendered = false;
+      releaseCanvas(pageEl);
+    }
+    pageMeta.clear();
+    if (translatedPdfDoc) {
+      const d = translatedPdfDoc;
+      translatedPdfDoc = null;
+      try { await d.destroy(); } catch (_) { /* ignore */ }
+    }
+    translatedBytes = null;
+    return null;
+  }
+
   const pageCount = Math.min(doc.pages.length, originalPdfDoc.numPages, translatedPdfDoc.numPages);
   for (let i = 0; i < pageCount; i++) {
     // G3：世代失配 = 第二輪 renderReader 已清欄開跑——本輪自我終止，不再 append
     // 舊頁進新欄（交錯混排）也不對可能已 close 的 pdfDoc 空燒。自己開的
     // translatedPdfDoc 順手收掉（handle 不會 return，沒人幫收）
-    if (_myRenderGen !== _renderReaderGen) {
-      destroyed = true;
-      leftIO.disconnect();
-      rightIO.disconnect();
-      if (translatedPdfDoc) {
-        try { await translatedPdfDoc.destroy(); } catch (_) { /* ignore */ }
-        translatedPdfDoc = null;
-      }
-      return null;
-    }
+    if (_myRenderGen !== _renderReaderGen) return abandonRound();
     const leftPage = document.createElement('div');
     leftPage.className = 'reader-page reader-page-original';
     leftPage.dataset.pageIndex = String(i);
@@ -196,12 +270,29 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
 
     try {
       // 尺寸先就位(getViewport 不 rasterize,便宜)
-      const leftViewport = (await originalPdfDoc.getPage(i + 1)).getViewport({ scale: READER_RENDER_SCALE });
-      const rightViewport = (await translatedPdfDoc.getPage(i + 1)).getViewport({ scale: READER_RENDER_SCALE });
+      const lp = await orCancel(originalPdfDoc.getPage(i + 1));
+      if (lp === CANCELLED) return abandonRound();
+      const rp = await orCancel(translatedPdfDoc.getPage(i + 1));
+      if (rp === CANCELLED) return abandonRound();
+      const leftViewport = lp.getViewport({ scale: READER_RENDER_SCALE });
+      const rightViewport = rp.getViewport({ scale: READER_RENDER_SCALE });
       leftPage.dataset.baseWidth = String(leftViewport.width);
       leftPage.dataset.baseHeight = String(leftViewport.height);
       rightPage.dataset.baseWidth = String(rightViewport.width);
       rightPage.dataset.baseHeight = String(rightViewport.height);
+      if (i === 0 && autoFit) {
+        const fit = computeAutoFitZoom({
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          columnContentWidth: Math.min(columnContentWidth(originalCol), columnContentWidth(translatedCol)),
+          pageBaseWidth: Math.max(leftViewport.width, rightViewport.width),
+          fitLandscape,
+        });
+        if (fit !== null) {
+          currentZoom = fit;
+          if (typeof onZoomChange === 'function') onZoomChange(fit);
+        }
+      }
       applyZoomToPage(leftPage, currentZoom);
       applyZoomToPage(rightPage, currentZoom);
       pageMeta.set(leftPage, { idx: i, side: 'left', rendered: false, inZone: false });
@@ -221,7 +312,7 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
   async function renderAllPages() {
     for (const [pageEl, meta] of pageMeta) {
       if (destroyed || _myRenderGen !== _renderReaderGen) return;
-      if (!meta.rendered) await renderPage(pageEl);
+      if (!meta.rendered) await enqueueRender(pageEl, false);
     }
   }
   window.__skReaderRenderAll = renderAllPages;
@@ -254,7 +345,7 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
       const meta = pageMeta.get(pageEl);
       if (!meta) continue;
       if (meta.inZone) {
-        await renderPage(pageEl);
+        await enqueueRender(pageEl, true);
       } else if (meta.rendered) {
         meta.rendered = false;
         releaseCanvas(pageEl);
@@ -268,7 +359,7 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
       sync.setEnabled(syncEnabled);
     },
     setZoom(zoom) {
-      const z = Math.max(0.5, Math.min(2.0, zoom));
+      const z = Math.max(READER_ZOOM_MIN, Math.min(READER_ZOOM_MAX, zoom));
       currentZoom = z;
       for (const el of originalCol.querySelectorAll('.reader-page-original')) {
         applyZoomToPage(el, z);
@@ -299,7 +390,7 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
       const successPages = new Set();  // review G5:只重繪含重翻成功 block 的頁
       for (const { block, pageIdx } of failed) {
         if (destroyed) return { total: failed.length, success }; // 已換檔，停止燒 API
-        const r = await translateSingleBlock(block, { modelOverride, engine, glossary, extraPrompt });
+        const r = await translateSingleBlock(block, { modelOverride, engine, glossary, extraPrompt, filename: doc.meta?.filename || null });
         if (r.ok) { success++; successPages.add(pageIdx); }
       }
       // 至少有 1 個重翻成功 → 重建譯文 PDF + 只重繪變動頁

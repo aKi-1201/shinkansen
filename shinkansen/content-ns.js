@@ -298,6 +298,14 @@ if (window.__shinkansen_loaded) {
   // 改為所有 cue 統一提前 1s：_findActiveCue 以 currentTime + 此值查表，iOS 原生字幕軌
   // 的 VTTCue 時間軸整體前移同值，兩條顯示路徑一致。
   SK.ASR_CUE_LEAD_MS = 1000;
+
+  // 原生字幕軌（VTTCue）的文字會被瀏覽器當成 WebVTT cue 文字解析：`<` 起頭的片段被當成標籤、
+  // `&` 起頭的被當成字元參照。字幕原文 / 譯文是純文字，直接塞進去時「a < b」的 `<` 之後整段不顯示
+  // （實測 Chromium：`x <y z` 只顯示「x 」）。建立 cue 前一律先跳脫；YouTube iOS 全螢幕軌與
+  // X 影片字幕軌共用這一份
+  SK.escapeCueText = function escapeCueText(text) {
+    return String(text == null ? '' : text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const markInteraction = () => { SK._lastInteractionT = Date.now(); };
     // capture phase + passive: 確保最早 fire,不阻塞網頁 listener。
@@ -334,6 +342,60 @@ if (window.__shinkansen_loaded) {
       }).catch(() => {}); // fire-and-forget
     } catch { /* 靜默 */ }
   };
+
+  // ─── 自家 UI 容器掛載 + 被頁面移除後自動掛回 ─────────────
+  // toast 與懸浮按鈕各是一個掛在 <html> 底下的 Shadow DOM host（不進 <body>，避免混進
+  // 文章內容）。<html> 的直接子節點不在任何前端框架的管轄範圍內，但「整份文件交給框架
+  // 管」的頁面（root 是 document 的 SSR 框架）在 hydration 失敗改走整頁 client render、
+  // 或頁面腳本重建 <html> 內容時，會把 <head> / <body> 以外的節點清掉——host 一旦被移出
+  // 文件就再也不顯示：按鈕消失、翻譯進度 toast 不出現，但翻譯本身照常（issue #77 的症狀
+  // 組合）。
+  // 修法（結構性通則，不看站點）：所有常駐 host 走這個單一入口掛載，監看 document 與
+  // <html> 的直接子節點變動（不開 subtree，成本只跟 <html> 層級的增刪有關），host 不在
+  // 文件內就掛回目前的 <html>；<html> 本身被換掉時改監看新的那個。
+  // 防互搶：頁面若持續移除，每個視窗期最多掛回 HOST_REMOUNT_MAX 次，超過就等下個視窗期，
+  // 不跟頁面無限來回。orphan（extension context 已死）不掛回，避免舊 instance 的 UI 復活。
+  const HOST_REMOUNT_WINDOW_MS = 10000;
+  const HOST_REMOUNT_MAX = 20;
+  const _persistentHosts = [];
+  let _hostObserver = null;
+  let _hostObservedRoot = null;
+  let _hostRemountWindowStart = 0;
+  let _hostRemountCount = 0;
+  function _observeHostRoot() {
+    if (!_hostObserver) return;
+    const root = document.documentElement;
+    if (root === _hostObservedRoot) return;
+    _hostObserver.disconnect();
+    _hostObservedRoot = root;
+    _hostObserver.observe(document, { childList: true });
+    if (root) _hostObserver.observe(root, { childList: true });
+  }
+  function _remountDetachedHosts() {
+    _observeHostRoot();
+    const root = document.documentElement;
+    if (!root || !SK.isExtensionContextAlive()) return;
+    for (const host of _persistentHosts) {
+      if (host.isConnected) continue;
+      const now = Date.now();
+      if (now - _hostRemountWindowStart > HOST_REMOUNT_WINDOW_MS) {
+        _hostRemountWindowStart = now;
+        _hostRemountCount = 0;
+      }
+      if (_hostRemountCount >= HOST_REMOUNT_MAX) return;
+      _hostRemountCount++;
+      try { root.appendChild(host); } catch (_e) { /* 文件正在重建，下次變動再試 */ }
+    }
+  }
+  SK.mountPersistentHost = function mountPersistentHost(host) {
+    document.documentElement.appendChild(host);
+    _persistentHosts.push(host);
+    if (!_hostObserver && typeof MutationObserver === 'function') {
+      _hostObserver = new MutationObserver(_remountDetachedHosts);
+      _observeHostRoot();
+    }
+  };
+  SK._hostRemountStats = () => ({ count: _hostRemountCount, max: HOST_REMOUNT_MAX });   // regression spec 用
 
   // ─── v1.8.19: 安全版 runtime.sendMessage ─────────────────
   // Extension reload / 更新時， 已載入頁面的 orphan content script 失去 extension
@@ -782,6 +844,23 @@ if (window.__shinkansen_loaded) {
     return null;
   };
 
+  // BCP 47 lang code 屬於哪個中文書寫系統：'hant'（繁）/ 'hans'（簡）/ null（非中文或判斷不出）。
+  // 依 subtag 解析，涵蓋兩段（zh-TW / zh-Hant）與三段（zh-Hant-TW / zh-Hans-CN）寫法——
+  // 只比對兩段的舊 regex 會把三段宣告（大型站台繁中介面常用）當成非中文。script subtag
+  //（4 字母）優先於 region；不帶任何 subtag 的 'zh' 沿用既有慣例視為簡體。
+  SK.zhScriptOfLang = function zhScriptOfLang(lang) {
+    if (!lang || typeof lang !== 'string') return null;
+    const parts = lang.toLowerCase().split(/[-_]/);
+    if (parts[0] !== 'zh') return null;
+    if (parts.length === 1) return 'hans';
+    const rest = parts.slice(1);
+    if (rest.includes('hant')) return 'hant';
+    if (rest.includes('hans')) return 'hans';
+    if (rest.some((p) => p === 'tw' || p === 'hk' || p === 'mo')) return 'hant';
+    if (rest.some((p) => p === 'cn' || p === 'sg')) return 'hans';
+    return null;
+  };
+
   // ─── v1.5.0 雙語對照模式常數 ─────────────────────────
   SK.TRANSLATION_WRAPPER_TAG = 'shinkansen-translation';
   SK.DEFAULT_MARK_STYLE = 'tint';
@@ -877,6 +956,17 @@ if (window.__shinkansen_loaded) {
     const style = SK.getCS(el);
     if (style) {
       if (style.visibility === 'hidden' || style.display === 'none') return false;
+      // display:contents 元素自己不產生 box：offsetParent 恆為 null、自身 rect 恆為 0×0，
+      // 量自己必判成不可見（圖說 `<span><p style="display:contents">` 整段漏翻）。
+      // 改量子內容的 range——祖先 display:none 時 range 一樣是 0×0，隱藏判斷不失效
+      if (style.display === 'contents') {
+        try {
+          const range = el.ownerDocument.createRange();
+          range.selectNodeContents(el);
+          const r = range.getBoundingClientRect();
+          return !(r.width === 0 && r.height === 0);
+        } catch (_e) { return true; }
+      }
     }
     let rect = null;
     if (el.offsetParent === null) {
@@ -892,6 +982,13 @@ if (window.__shinkansen_loaded) {
       if (rect.width <= 1 && rect.height <= 1) return false;
     }
     return true;
+  };
+
+  // SVG 命名空間的元素（<svg> 本身與內部的 <title> / <desc> / <text> / 圖形）。
+  // 序列化與注入兩層共用：SVG 內部文字一律不是可翻正文
+  const _SVG_NS = 'http://www.w3.org/2000/svg';
+  SK.isSvgElement = function isSvgElement(el) {
+    return !!el && el.namespaceURI === _SVG_NS;
   };
 
   // 是否含有需要保留的媒體元素
@@ -997,6 +1094,46 @@ if (window.__shinkansen_loaded) {
     return !!(el.classList && el.classList.contains('notranslate'));
   };
 
+  // (3) 數學公式：MathML `<math>` 本體，以及兩大公式排版器的輸出根節點——MathJax 3/4
+  //     的 `<mjx-container>`、MathJax 2 的 `.MathJax` / `.MathJax_Display` /
+  //     `.MathJax_CHTML` / `.MathJax_SVG`、KaTeX 的 `.katex`。公式內部是一顆一顆的
+  //     符號節點（加上給報讀器用的隱藏 MathML 副本與 LaTeX 原文），攤平成文字送翻會
+  //     被逐字拆行、改寫成 Unicode 純文字或露出 LaTeX；化學式（mhchem）也經這兩個
+  //     排版器輸出，同條規則涵蓋。判準是排版器固定輸出的根節點標記，不綁站點。
+  //     MathML 元素不在 HTML namespace，tagName 不會轉大寫，用 localName 比對
+  const _MATH_ROOT_CLASSES = ['katex', 'MathJax', 'MathJax_Display', 'MathJax_CHTML', 'MathJax_SVG'];
+  SK.isMathElement = function isMathElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    const ln = el.localName;
+    if (ln === 'math' || ln === 'mjx-container') return true;
+    const cl = el.classList;
+    if (!cl || cl.length === 0) return false;
+    for (const c of _MATH_ROOT_CLASSES) if (cl.contains(c)) return true;
+    return false;
+  };
+  // 與 isMathElement 同一份判準的 selector 版（querySelector 一次掃子樹用）
+  SK.MATH_ROOT_SELECTOR = ['math', 'mjx-container', ..._MATH_ROOT_CLASSES.map((c) => '.' + c)].join(',');
+  // el 的 textContent，但扣掉公式子樹內的文字。只裝公式的容器（論文的公式表格格子、
+  // 獨佔一行的區塊公式外框）據此判定「沒有可翻文字」，不成為翻譯單位；沒有公式的
+  // 元素直接回 textContent，不多走 walker
+  SK.textExcludingMath = function textExcludingMath(el) {
+    if (!el) return '';
+    if (SK.isMathElement(el)) return '';
+    if (!el.querySelector || !el.querySelector(SK.MATH_ROOT_SELECTOR)) return el.textContent || '';
+    let out = '';
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        if (n.nodeType === Node.ELEMENT_NODE) {
+          return SK.isMathElement(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let n;
+    while ((n = walker.nextNode())) out += n.nodeValue;
+    return out;
+  };
+
   const _ICON_FONT_RE = /icon|symbol|glyph/i;
   const _LIGATURE_TOKEN_RE = /^[A-Za-z0-9_-]{1,40}$/;
   SK.isIconFontLigature = function isIconFontLigature(el) {
@@ -1042,6 +1179,56 @@ if (window.__shinkansen_loaded) {
     return false;
   };
 
+  // ─── 不帶可翻文字的「非正文載體」──────────────────────────────
+  // 四種結構：表單控制項（勾選清單的 <input type=checkbox>）、段落內的 <style>（維基把
+  // `.cs1-maint{display:none}` 這類整頁規則放在參考文獻段落裡，丟了整頁隱藏規則跟著消失）、
+  // 只有符號的連結（腳註回跳「↩」、hover 才顯示的標題錨點「¶」）、視覺隱藏的報讀器文字
+  //（sr-only「▢」）。
+  // 這些外框原本在序列化時被當透明層攤平（控制項更是整顆丟掉），clean-slate 注入後
+  // 元素消失，裡面的符號變成看得見的一般文字、勾選框不見。改成整顆保留為 ⟦*N⟧ 不送翻。
+  // 判斷只看結構（控制項 tag、href、computed 隱藏樣式），不看站點 class。
+  // 有實質文字的照舊走 paired / 翻譯（sr-only「(opens in new tab)」這類要翻）。
+  // 一律整顆原樣保留的 tag（都在 HARD_EXCLUDE_TAGS：偵測不進去，但段落內的不能丟）
+  SK.KEEP_AS_IS_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA', 'STYLE']);
+  SK.FORM_CONTROL_SELECTOR = 'input, select, textarea';
+
+  // 視覺隱藏：display:none / visibility:hidden / opacity:0（hover 才顯示）/ sr-only
+  //（absolute + 1×1 裁切，同 isVisible 的判斷）。離線節點（docx / epub run）沒有渲染，一律否
+  function isVisuallyHiddenInline(el) {
+    if (!el.isConnected) return false;
+    const cs = SK.getCS(el);
+    if (!cs) return false;
+    if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+    if (parseFloat(cs.opacity) === 0) return true;
+    if (cs.position === 'absolute' || cs.position === 'fixed') {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 && r.height <= 1) return true;
+    }
+    return false;
+  }
+
+  SK.isNonProseCarrier = function isNonProseCarrier(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (SK.KEEP_AS_IS_TAGS.has(el.tagName)) return true;
+    // 用 textContent（含隱藏文字）判斷：只要有實質文字就交給既有的翻譯路徑
+    const txt = el.textContent || '';
+    if (SK.hasSubstantiveText(txt)) return false;
+    if (el.querySelector(SK.FORM_CONTROL_SELECTOR)) return true;
+    // 完全沒字的外框（圖片連結、媒體外框）走既有的媒體保留路徑，不在這裡接
+    if (!txt.trim()) return false;
+    if (el.tagName === 'A' ? el.hasAttribute('href') : !!el.querySelector('a[href]')) return true;
+    return isVisuallyHiddenInline(el);
+  };
+
+  // 要放回活的原節點、不能 clone 的載體：KEEP_AS_IS_TAGS 本身（勾選狀態、listener、
+  // 已套用的樣式表），以及只包表單控制項的無字外框。這些 tag 在 HARD_EXCLUDE_TAGS，
+  // 序列化端必須在排除檢查之前接住
+  SK.isLiveNonProseCarrier = function isLiveNonProseCarrier(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (SK.KEEP_AS_IS_TAGS.has(el.tagName)) return true;
+    return SK.isNonProseCarrier(el) && !!el.querySelector(SK.FORM_CONTROL_SELECTOR);
+  };
+
   // 「原子保留」子樹
   SK.isAtomicPreserve = function isAtomicPreserve(el) {
     if (el.tagName === 'SUP' && el.classList && el.classList.contains('reference')) return true;
@@ -1051,7 +1238,10 @@ if (window.__shinkansen_loaded) {
     // 保留為 ⟦*N⟧ 不送 LLM（人名、icon 名）。偵測層對同樣訊號整顆 skip，見
     // content-detect.js isInsideExcludedContainer。
     if (SK.isNoTranslateMarked(el) || SK.isIconFontLigature(el)) return true;
+    // 段落內 inline 數學公式整顆保留（偵測層同訊號整顆 skip，見 isInsideExcludedContainer）
+    if (SK.isMathElement(el)) return true;
     if (SK.isIconGlyphElement(el)) return true;
+    if (SK.isNonProseCarrier(el)) return true;
     return false;
   };
 
@@ -1089,6 +1279,8 @@ if (window.__shinkansen_loaded) {
       // BUTTON 在 HARD_EXCLUDE_TAGS 擋 form / dialog widget,inline 用法必須開洞保留。
       // 必須先於 HARD_EXCLUDE 檢查。
       if (n.tagName === 'BUTTON' && SK.hasSubstantiveContent(n)) return true;
+      // 表單控制項 / <style> 在 HARD_EXCLUDE_TAGS，段落內的要整顆保留（isNonProseCarrier），先於排除檢查
+      if (SK.KEEP_AS_IS_TAGS.has(n.tagName)) return true;
       if (SK.HARD_EXCLUDE_TAGS.has(n.tagName)) continue;
       if (SK.isAtomicPreserve(n)) return true;
       if (SK.isPreservableInline(n)) return true;
@@ -1155,6 +1347,9 @@ if (window.__shinkansen_loaded) {
         while (p && p !== el) {
           if (SK.HARD_EXCLUDE_TAGS.has(p.tagName)) return NodeFilter.FILTER_REJECT;
           if (p.tagName === 'PRE' && p.querySelector('code')) return NodeFilter.FILTER_REJECT;
+          // SVG 內的 <title> / <desc> 文字不可見也不是正文：算進來的話，title 比可見文字長
+          // 就會被挑成「最長文字節點」，譯文寫進看不見的 <title>
+          if (SK.isSvgElement(p)) return NodeFilter.FILTER_REJECT;
           const cs = p.ownerDocument?.defaultView?.getComputedStyle?.(p);
           if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
             return NodeFilter.FILTER_REJECT;
@@ -1533,6 +1728,7 @@ if (window.__shinkansen_loaded) {
     });
     try { if (SK.YT?.active) SK.stopYouTubeTranslation?.(); } catch (_) {}
     try { SK.stopXSubtitles?.(); } catch (_) {}
+    try { SK.stopDriveSubtitles?.(); } catch (_) {}
   }
   window.addEventListener(_INSTANCE_PING, (e) => {
     const d = e.detail;

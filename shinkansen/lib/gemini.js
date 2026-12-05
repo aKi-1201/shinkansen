@@ -11,9 +11,10 @@ import { codedError } from './bg-error.js'; // 使用者面對錯誤帶 error co
 // 訊息表 / 分批外層全部收斂到 lib/llm-common.js，與 lib/openai-compat.js 共用單一實作。
 // 本檔只剩 Gemini 專屬：request body 組裝、回應形狀（candidates / usageMetadata）抽取、429 配額維度分類。
 import {
-  FETCH_TIMEOUT_MS, fetchWithRetry, readJsonBody, alignAndFallback, runChunkedBatch,
+  FETCH_TIMEOUT_MS, DEFAULT_TIMEOUT_RETRIES, fetchWithRetry, readJsonBody, alignAndFallback, runChunkedBatch,
   emptyContentError, parseLlmJson, emptyUsage,
 } from './llm-common.js';
+import { modelDropsSamplingParams } from './model-pricing.js';
 // 免費層配額：送出前依 RPM / TPM 排隊（rate-limiter）、額度用完自動換備援模型（model-fallback）
 import { geminiRateLimiter, estimateInputTokens } from './rate-limiter.js';
 import { resolveActiveModel, runWithModelFallback } from './model-fallback.js';
@@ -72,6 +73,21 @@ export function pickThinkingConfig(model) {
 }
 
 /**
+ * 取一個 candidate 的可見文字：把所有「非思考、text 為字串」的 part 依序接起來。
+ * 只讀 parts[0] 的話，回應把文字拆成多個 part 時後段遺失；第一個 part 是思考摘要
+ *（thought: true）時拿到的是思考內容。翻譯 / 術語表 / 譯名掃描 / 摘要共用。
+ */
+export function candidateText(candidate) {
+  const parts = candidate?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  let out = '';
+  for (const p of parts) {
+    if (p && p.thought !== true && typeof p.text === 'string') out += p.text;
+  }
+  return out;
+}
+
+/**
  * v1.10.18:統一解析 Gemini usageMetadata,三個呼叫點(translateChunk /
  * translateBatchStream / extractGlossary)共用,避免「同一份計費事實」三套實作 drift。
  *
@@ -102,6 +118,29 @@ export function parseGeminiUsage(meta) {
 }
 
 /**
+ * 要求 Priority tier 但被伺服器降級成 Standard 處理時（壅塞時官方行為，降級請求照
+ * Standard 計價），把這次 usage 整份標成 Standard 計價部分（std*Tokens，lib/billing.js
+ * computeBilling 對這部分不乘 Priority 倍率）。
+ * 實際處理的 tier 來源：回應 body 的 usageMetadata.serviceTier（2026-11-15 實測
+ * priority / flex / standard 三種請求都會回；串流每個 SSE event 也帶），沒有才看回應標頭
+ * x-gemini-service-tier。其他 tier、讀不到、與要求一致時 usage 原樣回傳。
+ */
+export function markTierDowngrade(usage, requestedTier, meta, resp) {
+  if (String(requestedTier || '').toUpperCase() !== 'PRIORITY') return usage;
+  let served = meta?.serviceTier || '';
+  if (!served) {
+    try { served = resp?.headers?.get?.('x-gemini-service-tier') || ''; } catch (_) { /* 無標頭 */ }
+  }
+  if (String(served).toLowerCase() !== 'standard') return usage;
+  return {
+    ...usage,
+    stdInputTokens: usage.inputTokens || 0,
+    stdOutputTokens: usage.outputTokens || 0,
+    stdCachedTokens: usage.cachedTokens || 0,
+  };
+}
+
+/**
  * v1.10.18:Gemini 3.x 的 generationConfig sampling 欄位。
  * Gemini 3 **不使用 top-k sampling**(topK 非允許參數,送了被後端忽略),且官方建議
  * Gemini 3 只靠 temperature=1.0、**不要設 topP/topK**(設了可能引發迴圈 / 退化)。
@@ -118,22 +157,9 @@ export function buildSamplingFields(model, { topP, topK } = {}) {
   return { topP, topK };
 }
 
-/**
- * v2.0.64:Gemini 3.6 Flash / 3.5 Flash-Lite 起官方淘汰 temperature / top_p / top_k
- * 取樣參數(目前被忽略,日後模型送了直接回 HTTP 400;官方指示「從所有要求中移除」),
- * 確定性需求改由 systemInstruction 明確規則承擔。
- * 判定:版本號 ≥ 3.6,或 3.5-flash-lite(此代起點;同版號的 gemini-3.5-flash 屬前代
- * 不在列)。版本解析對使用者自填的未來模型 ID(gemini-4-* 等)也命中,future-proof。
- */
-export function modelDropsSamplingParams(model) {
-  const m = String(model || '');
-  if (/gemini-3\.5-flash-lite/i.test(m)) return true;
-  const ver = m.match(/gemini-(\d+)(?:\.(\d+))?/i);
-  if (!ver) return false;
-  const major = Number(ver[1]);
-  const minor = Number(ver[2] || 0);
-  return major > 3 || (major === 3 && minor >= 6);
-}
+// modelDropsSamplingParams 本體在 lib/model-pricing.js（設定頁也要用，該檔無相依）；此處 re-export
+// 維持既有 import 路徑（openai-compat.js 註解與 unit spec 都從 gemini.js 取）。
+export { modelDropsSamplingParams };
 
 /**
  * temperature 欄位的模型 gating(與 buildSamplingFields 同哲學):淘汰取樣參數的
@@ -179,8 +205,9 @@ function extractRetryDelayMs(json) {
   return 0;
 }
 
-// 主翻譯 fetch 層級 timeout。15s = Flash 系列慢 case(~8s)留 2x margin,
-// 真正卡死的情境(Gemini 沒回 / 連線吊住)在 15s 後 AbortError,走下面 retry 路徑。
+// 主翻譯 fetch 層級 timeout(FETCH_TIMEOUT_MS,llm-common.js)。原 15s = Flash 系列慢 case(~8s)
+// 留 2x margin;2026-11-22 放寬到 45s + 逾時只重試 1 次(3.8 Flash 一批常 >15s,abort 掉的
+// 請求照樣計費卻不進快取)。真正卡死的情境在 45s 後 AbortError,走下面 retry 路徑。
 // 預設 preset 都是 Flash 系列(storage.js:617-618),Pro thinking 邊緣情境不納入。
 // v2.0.53:這個假設只對「網頁翻譯每批 ~20 段」成立——文件翻譯每批可達 50 段長文,
 // 輸出時間遠超 15s(日文書實例:850 段全因 15s 逾時失敗,且 abort 掉的請求
@@ -306,7 +333,7 @@ export async function extractGlossary(compressedText, settings) {
   }
   const ms = Date.now() - t0;
   // v1.10.18:outputTokens 計入 thoughtsTokenCount（見 parseGeminiUsage)。
-  const usage = parseGeminiUsage(json?.usageMetadata);
+  const usage = markTierDowngrade(parseGeminiUsage(json?.usageMetadata), serviceTier, json?.usageMetadata, resp);
   rateTicket.settle(usage.inputTokens);
 
   if (!resp.ok) {
@@ -316,7 +343,7 @@ export async function extractGlossary(compressedText, settings) {
     return { glossary: [], usage, _diag: `API error ${resp.status}: ${errMsg}` };
   }
 
-  const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const rawText = candidateText(json?.candidates?.[0]);
   const finishReason = json?.candidates?.[0]?.finishReason || 'unknown';
   await debugLog('info', 'glossary', 'glossary extraction response', {
     elapsed: ms, usage, rawChars: rawText.length, finishReason,
@@ -445,14 +472,14 @@ export async function extractTermRenderings(items, settings) {
   } finally {
     clearTimeout(abortTimer);
   }
-  const usage = parseGeminiUsage(json?.usageMetadata);
+  const usage = markTierDowngrade(parseGeminiUsage(json?.usageMetadata), geminiConfig.serviceTier, json?.usageMetadata, resp);
   rateTicket.settle(usage.inputTokens);
   if (!resp.ok) {
     const errMsg = json?.error?.message || `HTTP ${resp.status}`;
     await debugLog('error', 'scan', 'term renderings failed (API)', { status: resp.status, error: errMsg });
     return { renderings: [], usage, _diag: `API error ${resp.status}: ${errMsg}` };
   }
-  const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const rawText = candidateText(json?.candidates?.[0]);
   const parsedJson = parseLlmJson(rawText);
   if (!parsedJson.ok) {
     await debugLog('warn', 'scan', 'term renderings JSON parse failed', { error: parsedJson.error.message, preview: rawText.slice(0, 300) });
@@ -560,7 +587,7 @@ export async function summarizeArticle({ text, targetLangLabel, apiKey, model, s
     clearTimeout(abortTimer);
   }
 
-  const usage = parseGeminiUsage(json?.usageMetadata);
+  const usage = markTierDowngrade(parseGeminiUsage(json?.usageMetadata), serviceTier, json?.usageMetadata, resp);
   rateTicket.settle(usage.inputTokens);
   if (!resp.ok) {
     const errMsg = json?.error?.message || `HTTP ${resp.status}`;
@@ -568,7 +595,7 @@ export async function summarizeArticle({ text, targetLangLabel, apiKey, model, s
     return { summary: '', usage, _diag: `API error ${resp.status}: ${errMsg}` };
   }
 
-  const rawText = (json?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  const rawText = (candidateText(json?.candidates?.[0])).trim();
   await debugLog('info', 'summary', 'instapaper summary done', { elapsed: Date.now() - t0, usage, chars: rawText.length });
   return { summary: rawText, usage };
 }
@@ -681,8 +708,8 @@ async function translateChunk(texts, settings, glossary, fixedGlossary, forbidde
   const estTokens = estimateInputTokens(JSON.stringify(body).length);
   let rateTicket = null;
   // v2.0.53:文件翻譯路徑(TRANSLATE_DOC_BATCH)經 geminiOverrides 帶
-  // fetchTimeoutMs=120s + timeoutRetries=1;undefined 時 fetchWithRetry 用預設
-  //(15s / maxRetries),網頁翻譯行為不變
+  // fetchTimeoutMs=120s + timeoutRetries=1;undefined 時用網頁預設
+  //(FETCH_TIMEOUT_MS 45s / DEFAULT_TIMEOUT_RETRIES 1 次)
   const resp = await fetchWithRetry(url, body, {
     maxRetries,
     logPrefix: 'gemini',
@@ -691,7 +718,7 @@ async function translateChunk(texts, settings, glossary, fixedGlossary, forbidde
     headers: { 'x-goog-api-key': apiKey },
     timeoutMs: (typeof geminiConfig.fetchTimeoutMs === 'number' && geminiConfig.fetchTimeoutMs > 0)
       ? geminiConfig.fetchTimeoutMs : undefined,
-    timeoutRetries: (typeof geminiConfig.timeoutRetries === 'number') ? geminiConfig.timeoutRetries : null,
+    timeoutRetries: (typeof geminiConfig.timeoutRetries === 'number') ? geminiConfig.timeoutRetries : DEFAULT_TIMEOUT_RETRIES,
   });
 
   // API 回傳非 JSON 時（HTML 錯誤頁、空回應、CDN 擋下的 502 HTML 頁面等）帶前 200 字 preview 拋 badResponse
@@ -711,14 +738,14 @@ async function translateChunk(texts, settings, glossary, fixedGlossary, forbidde
   // 模型拒絕回應、promptFeedback.blockReason 不為空等情況）。
   const candidate = json?.candidates?.[0];
   const finishReason = candidate?.finishReason || 'unknown';
-  const text = candidate?.content?.parts?.[0]?.text || '';
+  const text = candidateText(candidate);
 
   // v1.10.18:outputTokens 計入 thoughtsTokenCount（見 parseGeminiUsage)。
   // cachedTokens 為 Gemini 3 系列 implicit cache 命中的 input 子集，未命中欄位不出現 → 0。
   // 2026-09-11 code review §3.5-2：提前到 blocked / empty 檢查之前——這兩條 throw 之前
   // input(+thinking)token 已計費，要掛 err.usage 讓 translateBatch 外層加總、background
   // 記帳（streaming 路徑早有掛，non-streaming 漏掉 → 兩路 drift,thinking 燒掉的 token 漏帳）。
-  const chunkUsage = parseGeminiUsage(json?.usageMetadata);
+  const chunkUsage = markTierDowngrade(parseGeminiUsage(json?.usageMetadata), serviceTier, json?.usageMetadata, resp);
   rateTicket?.settle(chunkUsage.inputTokens);
 
   // 檢查 promptFeedback（整個 prompt 被擋的情況，candidates 會是空陣列）
@@ -861,7 +888,7 @@ async function translateBatchStreamOnce(texts, settings, glossary, fixedGlossary
 
   const t0 = Date.now();
 
-  // 跟 fetchWithRetry 一致的 15s headers timeout — 真正卡死(Gemini 不回 response headers)
+  // 跟 fetchWithRetry 一致的 headers timeout（FETCH_TIMEOUT_MS）— 真正卡死(Gemini 不回 response headers)
   // 在 FETCH_TIMEOUT_MS 後 AbortError。headers 收到後 clearTimeout,stream phase 改靠
   // 外部 signal 控制(user 按 × 取消或 background.js inFlightStreams 清掉時 abort)。
   // 用 internal AC + forward external signal,讓 ac.signal 同時 cover headers timeout
@@ -938,6 +965,37 @@ async function translateBatchStreamOnce(texts, settings, glossary, fixedGlossary
     }
   }
 
+  // 處理一個 SSE event（迴圈內逐個呼叫；串流結束時殘留在 buffer 的最後一個 event 也走這裡）
+  const processEvent = (eventBlock) => {
+    if (!eventBlock.startsWith('data: ')) return;
+    const dataStr = eventBlock.slice(6);
+
+    let json;
+    try {
+      json = JSON.parse(dataStr);
+    } catch (_) {
+      return;  // 以空行切出的 event 才會走到這裡，非 JSON 代表該 event 本身異常（註解 / 心跳等），跳過
+    }
+
+    const candidate = json?.candidates?.[0];
+    const partText = candidateText(candidate);
+    const fr = candidate?.finishReason;
+    if (fr) finishReason = fr;
+    if (json?.promptFeedback?.blockReason) blockReason = json.promptFeedback.blockReason;
+
+    if (partText) {
+      allText += partText;
+      tryEmitSegments();
+    }
+
+    // 每個 SSE event 都帶 usageMetadata,取最後一個就是整批最終 usage。
+    // v1.10.18:outputTokens 計入 thoughtsTokenCount(見 parseGeminiUsage)。
+    const meta = json?.usageMetadata;
+    if (meta) {
+      lastUsage = markTierDowngrade(parseGeminiUsage(meta), serviceTier, meta, resp);
+    }
+  };
+
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -956,35 +1014,16 @@ async function translateBatchStreamOnce(texts, settings, glossary, fixedGlossary
         if (!m) break;
         const eventBlock = buffer.slice(0, m.index);
         buffer = buffer.slice(m.index + m[0].length);
-        if (!eventBlock.startsWith('data: ')) continue;
-        const dataStr = eventBlock.slice(6);
-
-        let json;
-        try {
-          json = JSON.parse(dataStr);
-        } catch (_) {
-          continue;  // 以空行切出的 event 才會走到這裡，非 JSON 代表該 event 本身異常（註解 / 心跳等），跳過
-        }
-
-        const candidate = json?.candidates?.[0];
-        const partText = candidate?.content?.parts?.[0]?.text || '';
-        const fr = candidate?.finishReason;
-        if (fr) finishReason = fr;
-        if (json?.promptFeedback?.blockReason) blockReason = json.promptFeedback.blockReason;
-
-        if (partText) {
-          allText += partText;
-          tryEmitSegments();
-        }
-
-        // 每個 SSE event 都帶 usageMetadata,取最後一個就是整批最終 usage。
-        // v1.10.18:outputTokens 計入 thoughtsTokenCount(見 parseGeminiUsage)。
-        const meta = json?.usageMetadata;
-        if (meta) {
-          lastUsage = parseGeminiUsage(meta);
-        }
+        processEvent(eventBlock);
       }
     }
+    // 串流結束：沖出解碼器裡還沒吐完的位元組，並處理最後一個沒有以空行結尾的 event。
+    // 原本只在看到空行時才處理 event——伺服器 / 中間代理最後一筆沒補空行時，那一筆的譯文尾段與
+    // 最終用量（usageMetadata）會整個掉（code review 2026-09-11 §3.5-5）
+    buffer += decoder.decode();
+    const tail = buffer.replace(/[\r\n]+$/, '');
+    buffer = '';
+    if (tail) processEvent(tail);
   } catch (err) {
     // 中途失敗 / 使用者取消時，SSE 已解析出的 usage(每個 event 都帶 usageMetadata)
     // 是已付費 token——掛在 err.usage 讓呼叫端記帳(對齊 translateBatch 的

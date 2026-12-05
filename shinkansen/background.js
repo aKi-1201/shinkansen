@@ -1,16 +1,16 @@
 // background.js — Shinkansen Service Worker
-// 職責：接收翻譯請求、呼叫 Gemini API、處理快取、處理快捷鍵、統一除錯 Log。
+// 職責：接收翻譯請求、呼叫 Gemini API、處理快取、處理快速鍵、統一除錯 Log。
 
 import { browser } from './lib/compat.js';
 import { IS_IOS_BUILD } from './lib/distribution.js'; // Phase 2: host app 設定橋接只在 iOS build 走 native messaging
-import { translateBatch, extractGlossary, extractTermRenderings, translateBatchStream, summarizeArticle } from './lib/gemini.js';
-import { translateBatch as translateBatchCustom, extractGlossary as extractGlossaryCustom } from './lib/openai-compat.js'; // v1.5.7
+import { modelDropsSamplingParams, translateBatch, extractGlossary, extractTermRenderings, translateBatchStream, summarizeArticle } from './lib/gemini.js';
+import { translateBatch as translateBatchCustom, extractGlossary as extractGlossaryCustom, parseExtraHeaders, buildRequestHeaders, resolveEndpointUrl, buildRequestBody, parseResponseBody } from './lib/openai-compat.js'; // v1.5.7
 import { translateGoogleBatch } from './lib/google-translate.js';
 import { getSettingsCached, setSettings, cleanupLegacySyncKeys, DEFAULT_SUBTITLE_SYSTEM_PROMPT, DEFAULT_ASR_SUBTITLE_SYSTEM_PROMPT, DEFAULT_DOC_SYSTEM_PROMPT, DOC_INLINE_MARKER_INSTRUCTION, getEffectiveSystemPrompt, getEffectiveSubtitleSystemPrompt, getEffectiveAsrSubtitleSystemPrompt, getEffectiveDocSystemPrompt, getEffectiveGlossaryPrompt, LANG_LABELS, isPromptUnchangedFromAnyTargetDefault, DEFAULT_SETTINGS } from './lib/storage.js';
 import { debugLog, getLogs, clearLogs, getPersistedLogs, getAnomalyLogs, clearPersistedLogs } from './lib/logger.js';
 import * as cache from './lib/cache.js';
 import * as usageDB from './lib/usage-db.js'; // v0.86: 用量紀錄 IndexedDB
-import { getPricingForModel } from './lib/model-pricing.js';  // v1.4.12: preset 依 model 查定價
+import { getPricingForModel, isExpiredPromoPricing } from './lib/model-pricing.js';  // v1.4.12: preset 依 model 查定價
 import { detectForbiddenTermLeaks } from './lib/forbidden-terms.js'; // v1.5.6
 import { filterEchoPairsForCache } from './lib/system-instruction.js'; // v2.0.52: echo 快取防護（pipeline.writeBatchCache 注入用）
 import { checkForUpdate, markUpdateNoticeShown, localTodayKey } from './lib/update-check.js'; // v1.6.1
@@ -23,9 +23,10 @@ import { codedError } from './lib/bg-error.js'; // 使用者面對錯誤帶 erro
 // 內容與 getSettings 相同（test/regression/bg-settings-cache-invalidation.spec.js 鎖「改設定後下一筆
 // 請求立即看到新值」）。
 // 2026-09-12 批次 6（§5.1）：計費公式單一資料源 + 三條翻譯 handler 共用 pipeline
-import { computeBilling, geminiCachedRate, resolveCustomProviderCachedRate, customProviderPricing } from './lib/billing.js';
+import { computeBilling, geminiCachedRate, resolveCustomProviderCachedRate, customProviderPricing, withServiceTier } from './lib/billing.js';
 import { createTranslatePipeline } from './lib/translate-pipeline.js';
-import { saveToInstapaper, buildInstapaperPayload } from './lib/instapaper.js'; // 送到 Instapaper（Alt+I 快捷鍵路徑）
+import { saveToInstapaper, buildInstapaperPayload } from './lib/instapaper.js'; // 送到 Instapaper（Alt+I 快速鍵路徑）
+import { pickCommandTab } from './lib/command-tab.js'; // manifest 快速鍵挑有鍵盤焦點的分頁（Safari 分割畫面）
 import { planStreamingPartialReuse } from './lib/stream-reuse.js'; // v1.10.61: streaming 批次 missing-only 分流
 import { convertZhBatch, ZH_CONVERT_DIRECTIONS } from './lib/zh-convert.js'; // 簡繁本地互轉（OpenCC 字典，lazy load）
 import './lib/domain-utils.js'; // UMD 副作用載入（掛 globalThis.__SKDomain）：網域術語表 byDomain 比對走與白名單同一份規則
@@ -33,7 +34,7 @@ import './lib/domain-utils.js'; // UMD 副作用載入（掛 globalThis.__SKDoma
 // instapaper-keys.js（gitignored）的 consumer 金鑰載入。
 // 不能用 dynamic import()：MV3 service worker 禁止 dynamic import（實測 throw
 // "import() is disallowed on ServiceWorkerGlobalScope"），這正是「popup 送得出去、
-// 快捷鍵一定失敗」的根因——SW 載不到金鑰 → saveToInstapaper 回 CONFIG。
+// 快速鍵一定失敗」的根因——SW 載不到金鑰 → saveToInstapaper 回 CONFIG。
 // 改用 fetch 自家檔案原始碼（SW 可 fetch 自己打包的資源）+ regex 抽兩個 hex 金鑰
 //（檔案格式由我們自己的模板控制）。缺檔（fresh clone / CI）→ fetch 失敗 catch →
 // 金鑰留空 → 功能停用。載入後掛 globalThis.__SK，lib/instapaper.js 的
@@ -362,6 +363,15 @@ function preferArticleGlossaryEntries(fixedGlossaryEntries, articleGlossary, ena
 //   + '_p<hash8>'（customPrompt 非空時。呼叫端只在「effective system prompt ≠ 該路徑任一
 //     target 的預設 prompt」時傳入使用者 saved 字面值（見 customPromptForKey）——未客製
 //     不加，既有快取不失效；客製後改 prompt 既有快取自動失效，改回預設回原 key）
+// Gemini 3.6+ / 3.5 Flash-Lite 已淘汰 temperature（lib/model-pricing.js modelDropsSamplingParams，
+// 請求端 buildTemperatureField 不送）。這些模型的譯文與 temperature 無關，進 key 的值改用
+// 「該路徑的預設值」：網頁 / 字幕路徑 = temperatureDefault → 不加 _t 段；文件路徑一律加 _t
+// 的既有形態不變（_t1.00），預設使用者的既有快取不失效。使用者在設定頁改 temperature
+// 不再讓這些模型的快取失效重翻（重新計費卻拿到同性質的譯文）。
+function temperatureForKey(model, temperature, pathDefault) {
+  return modelDropsSamplingParams(model) ? pathDefault : temperature;
+}
+
 async function buildCacheKeySuffix({
   cacheTag = '',
   glossary = null,
@@ -618,7 +628,7 @@ async function _handleAsrSubtitleBatch(payload, sender, cacheTag, namespace) {
     temperature: yt.temperature ?? 0.1,
   };
   if (yt.model) geminiOverrides.model = yt.model;
-  const pricingOverride = (yt.pricing && yt.pricing.inputPerMTok != null) ? yt.pricing : null;
+  const pricingOverride = ytPricingOverride(yt);
   // ASR 路徑不套用固定術語表 / 黑名單（ASR prompt 已內含禁用詞規則，且 JSON 包裝增加術語注入難度）
   return handleTranslate(payload, sender, geminiOverrides, pricingOverride, cacheTag,
     false, false,
@@ -627,7 +637,7 @@ async function _handleAsrSubtitleBatch(payload, sender, cacheTag, namespace) {
 }
 
 // v2.0.53:文件翻譯批次的 fetch 逾時（TRANSLATE_DOC_BATCH* 兩個 handler 共用）。
-// 網頁翻譯的 15s 假設（gemini.js FETCH_TIMEOUT_MS）對「每批可達 50 段長文」不成立,
+// 網頁翻譯的 45s 預設（llm-common.js FETCH_TIMEOUT_MS，原 15s）對「每批可達 50 段長文」不成立,
 // 詳見兩個 handler 內的註解
 const DOC_FETCH_TIMEOUT_MS = 120_000;
 
@@ -736,7 +746,7 @@ const messageHandlers = {
           temperature: yt.temperature ?? 0.1,
         };
         if (yt.model) geminiOverrides.model = yt.model;
-        const pricingOverride = (yt.pricing && yt.pricing.inputPerMTok != null) ? yt.pricing : null;
+        const pricingOverride = ytPricingOverride(yt);
         await handleTranslateStream(payload, sender, streamId, tabId, {
           cacheTag: '_yt',
           geminiOverrides,
@@ -801,7 +811,7 @@ const messageHandlers = {
       // 若使用者設定了獨立 YouTube 模型，覆蓋 geminiConfig.model
       if (yt.model) geminiOverrides.model = yt.model;
       // ytSubtitle.pricing 非空時傳入，讓 handleTranslate 用正確計價計算費用
-      const pricingOverride = (yt.pricing && yt.pricing.inputPerMTok != null) ? yt.pricing : null;
+      const pricingOverride = ytPricingOverride(yt);
       // v1.5.8: 字幕路徑預設不套用固定術語表 / 黑名單，使用者可在 YouTube 字幕分頁開 toggle
       return handleTranslate(payload, sender, geminiOverrides, pricingOverride, '_yt',
         yt.applyFixedGlossary === true,
@@ -847,6 +857,12 @@ const messageHandlers = {
     handler: async (payload, sender) => {
       const url = payload?.url;
       if (!url || !sender?.tab?.id) return { ok: false, error: 'invalid payload' };
+      // 只代抓 Drive 的字幕端點。訊息來自網頁內的 content script：沒有這道檢查的話，任何能
+      // 冒用這個訊息的頁面內容都能叫背景去抓任意網址（背景有 host 權限、不受頁面同源限制）
+      if (!isDriveTimedtextUrl(url)) {
+        debugLog('warn', 'drive', 'timedtext url rejected (not a Drive timedtext endpoint)', { url: String(url).slice(0, 200) });
+        return { ok: false, error: 'url not allowed' };
+      }
       debugLog('info', 'drive', 'timedtext url received from iframe', {
         tabId: sender.tab.id,
         frameId: sender.frameId,
@@ -1083,14 +1099,19 @@ const messageHandlers = {
   },
   // v1.5.7: API Key 測試 — 設定頁「測試」按鈕觸發。
   // Gemini 走 GET models/<model>（key 走 x-goog-api-key header）不耗 token；
-  // OpenAI-compat 走 POST /chat/completions ping(v1.8.43 起不帶 max_tokens)，耗 ~1-3 token。
+  // OpenAI-compat 走 POST /chat/completions（或 /responses，依 API 格式）ping(v1.8.43 起不帶 max_tokens)，耗 ~1-3 token。
   TEST_GEMINI_KEY: {
     async: true,
     handler: (payload) => testGeminiKey(payload),
   },
   TEST_CUSTOM_PROVIDER: {
     async: true,
-    handler: (payload) => testCustomProvider(payload),
+    // 只接受擴充功能自己的頁面（設定頁的「測試」按鈕）：payload 帶任意 baseUrl 與 key，
+    // 網頁內的 content script 不該能叫背景對任意網址發帶 Authorization 的請求
+    handler: (payload, sender) => {
+      if (!isExtensionPageSender(sender)) throw new Error('TEST_CUSTOM_PROVIDER: sender not allowed');
+      return testCustomProvider(payload);
+    },
   },
   // v1.4.0: Google Translate 字幕翻譯（快取 key 用 _gt_yt 後綴）
   TRANSLATE_SUBTITLE_BATCH_GOOGLE: {
@@ -1243,6 +1264,9 @@ const messageHandlers = {
     handler: async (payload) => {
       const url = payload?.url;
       if (!url) throw new Error('missing url');
+      // 只開 Google 文件的 mobilebasic 頁（content.js getGoogleDocsMobileBasicUrl 產生的形狀）；
+      // 不檢查的話這個訊息等於「替頁面開任意網址的新分頁並自動觸發翻譯」
+      if (!isGoogleDocsMobileBasicUrl(url)) throw new Error('OPEN_GDOC_MOBILE: url not allowed');
       const tab = await browser.tabs.create({ url });
       debugLog('info', 'system', 'opened Google Docs mobilebasic tab', { url, tabId: tab.id });
 
@@ -1571,6 +1595,8 @@ async function handleTranslateStream(payload, sender, streamId, tabId, opts = {}
   let effectivePricing = pricingOverride;
   if (!effectivePricing && overrides.model) effectivePricing = getPricingForModel(overrides.model, settings);
   if (!effectivePricing) effectivePricing = settings.pricing;
+  // 費用依這次請求送出的 service tier 計（Flex 半價 / Priority 1.8 倍，lib/billing.js）
+  effectivePricing = withServiceTier(effectivePricing, effectiveSettings.geminiConfig?.serviceTier);
 
   // 失敗路徑記帳（v1.10.46 批次 2-5 streaming 版）：中途失敗 / 取消 / hadMismatch 丟棄結果時，
   // SSE 已解析出的 usage 是已付費 token，content 端不會發 LOG_USAGE（error 路徑）或會在累計前
@@ -1597,7 +1623,9 @@ async function handleTranslateStream(payload, sender, streamId, tabId, opts = {}
       customPrompt: ('systemInstruction' in geminiOverrides)
         ? (customPromptOpt || '')
         : customPromptForKey(settings.geminiConfig?.systemInstruction, getEffectiveSystemPrompt),
-      temperature: effectiveSettings.geminiConfig?.temperature,
+      temperature: temperatureForKey(effectiveSettings.geminiConfig?.model,
+        effectiveSettings.geminiConfig?.temperature,
+        temperatureDefaultOpt ?? DEFAULT_SETTINGS.geminiConfig.temperature),
       temperatureDefault: temperatureDefaultOpt ?? DEFAULT_SETTINGS.geminiConfig.temperature,
     },
   });
@@ -1781,6 +1809,15 @@ async function handleTranslateStream(payload, sender, streamId, tabId, opts = {}
   }
 }
 
+// 字幕獨立計價（ytSubtitle.pricing）。回 null = 沒填，改走 model 查表 / settings.pricing。
+// 數字等於「已過期促銷價」時也視為沒填：那是設定頁選字幕模型時自動帶入的舊內建價，
+// 不是使用者自訂（lib/model-pricing.js isExpiredPromoPricing）
+function ytPricingOverride(yt) {
+  if (!yt?.pricing || yt.pricing.inputPerMTok == null) return null;
+  if (isExpiredPromoPricing(yt.model, yt.pricing)) return null;
+  return yt.pricing;
+}
+
 // pricingOverride：傳入時（如 YouTube 獨立計價）使用；null 則沿用 settings.pricing
 // keyExtras（2026-09-11 §3.6-4）：{ customPrompt, temperatureDefault } — caller 覆蓋 systemInstruction
 // 的路徑（字幕 / 文件）自帶客製 prompt 判定結果與該路徑 temperature 預設值；網頁主路徑不傳。
@@ -1817,6 +1854,8 @@ async function handleTranslate(payload, sender, geminiOverrides = {}, pricingOve
   if (!effectivePricing) {
     effectivePricing = settings.pricing;
   }
+  // 費用依這次請求送出的 service tier 計（Flex 半價 / Priority 1.8 倍，lib/billing.js）
+  effectivePricing = withServiceTier(effectivePricing, effectiveSettings.geminiConfig?.serviceTier);
 
   // 術語表 / 禁用詞 / cache key / 快取 / API / echo 過濾 / 寫快取 / 計費 / 落地 / 合併：共用 pipeline
   return pipeline.runTranslatePipeline({
@@ -1835,7 +1874,11 @@ async function handleTranslate(payload, sender, geminiOverrides = {}, pricingOve
       targetLanguage: effectiveSettings.targetLanguage,
       // temperature 進 key：文件路徑不帶 default（W7 起一律進 key，維持既有 _doc key 形態）；
       // 網頁 / 字幕路徑帶該路徑預設值，只有使用者改過才進 key（§3.6-4）
-      temperature: effectiveSettings.geminiConfig?.temperature,
+      temperature: temperatureForKey(effectiveSettings.geminiConfig?.model,
+        effectiveSettings.geminiConfig?.temperature,
+        cacheTag === '_doc'
+          ? DEFAULT_SETTINGS.translateDoc.temperature
+          : (keyExtras.temperatureDefault ?? DEFAULT_SETTINGS.geminiConfig.temperature)),
       temperatureDefault: cacheTag === '_doc'
         ? undefined
         : (keyExtras.temperatureDefault ?? DEFAULT_SETTINGS.geminiConfig.temperature),
@@ -1912,8 +1955,9 @@ async function testGeminiKey(payload) {
 
 /**
  * 測試自訂 OpenAI-compatible Provider。
- * 走 `POST /chat/completions` + 「ping」訊息，同時驗證 baseUrl / model / apiKey
- * 三者皆正確。比 GET /models 通用（部分 provider 不支援 GET /models)。
+ * 走 `POST /chat/completions`（API 格式選 Responses 時為 `POST /responses`，issue #74）+
+ * 「ping」訊息，同時驗證 baseUrl / model / apiKey / API 格式皆正確。端點、body、回應解析
+ * 與正式翻譯共用 lib/openai-compat.js 同一組函式。比 GET /models 通用（部分 provider 不支援 GET /models)。
  *
  * v1.8.43：不送 max_tokens——GPT-5 / o1 / o3 系列拒收 max_tokens 改認
  * max_completion_tokens，而 OpenRouter / DeepSeek / 較舊 OpenAI-compat 後端
@@ -1931,14 +1975,21 @@ async function testCustomProvider(payload) {
   // v1.8.41:Model ID 也允許為空（llama.cpp 啟動時鎖 model,body 不送 model 欄位即用 server 預設）。
   // 商用後端（OpenAI / OpenRouter / DeepSeek）會自然回「model required」4xx，讓 provider error 自己講話。
 
-  const url = /\/chat\/completions$/.test(baseUrl) ? baseUrl : baseUrl + '/chat/completions';
+  // 自訂 headers（issue #78）：測試路徑從嚴——任何一項格式有錯就直接回報，不送請求。
+  // 正式翻譯是略過壞項目繼續翻；測試時使用者正盯著結果，這裡講清楚比事後翻 log 好
+  const extraHeadersJson = typeof payload?.extraHeadersJson === 'string' ? payload.extraHeadersJson : '';
+  const headerErrors = parseExtraHeaders(extraHeadersJson).errors;
+  if (headerErrors.length > 0) {
+    const msg = headerErrors.join('; ');
+    return { ok: false, ...errorFields(codedError('customHeadersInvalid', { msg }, `自訂 headers 格式有誤：${msg}`)) };
+  }
+
+  const apiFormat = payload?.apiFormat;
+  const url = resolveEndpointUrl(baseUrl, apiFormat);
   try {
-    const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-    const reqBody = {
-      messages: [{ role: 'user', content: 'ping' }],
-      stream: false,
-    };
+    // 與正式翻譯同一支 buildRequestHeaders（單一資料源）
+    const headers = { 'Content-Type': 'application/json', ...buildRequestHeaders(apiKey, extraHeadersJson) };
+    const reqBody = buildRequestBody({ apiFormat, user: 'ping' });
     if (model) reqBody.model = model;
     const resp = await fetchWithTimeout(url, {
       method: 'POST',
@@ -1956,7 +2007,10 @@ async function testCustomProvider(payload) {
           ...errorFields(codedError('testNonJsonCustom', { status: resp.status }, `HTTP ${resp.status}，但 Provider 回應不是有效的 JSON。請確認 Base URL 是否為正確的 OpenAI-compatible API endpoint。`)),
         };
       }
-      const used = j?.usage?.total_tokens || j?.usage?.prompt_tokens || 0;
+      // Responses 格式：HTTP 200 但生成失敗（status: failed）不算測試通過
+      const parsedResp = parseResponseBody(j, apiFormat);
+      if (parsedResp.failure) return { ok: false, status: resp.status, message: parsedResp.failure };
+      const used = j?.usage?.total_tokens || parsedResp.usage.inputTokens || 0;
       const modelLabel = model || j?.model || 'server-default';
       return { ok: true, status: resp.status, code: 'okUsage', params: { model: modelLabel, tokens: used } };
     }
@@ -2112,6 +2166,8 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
     // 4. 記錄用量（費用 $0，以字元計）
     // v1.5.7: 走 upsertGoogleUsage 合併同一篇 URL 一小時內的批次到單一紀錄，
     // 避免一篇 BBC 長文炸出 5–20 筆同 URL Google MT entry。
+    // 記帳失敗（IndexedDB 配額 / 交易中止）不可讓已翻好、已寫快取的整批變成失敗
+    try {
     await usageDB.upsertGoogleUsage({
       url: sender?.tab?.url || '',
       title: '',
@@ -2128,6 +2184,9 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
       durationMs: 0,
       timestamp: Date.now(),
     });
+    } catch (err) {
+      debugLog('warn', 'api', 'google usage log failed', { error: err?.message || String(err) });
+    }
   }
 
   // 5. 合併結果
@@ -2210,7 +2269,7 @@ async function handleExtractGlossary(payload, sender) {
   let glossaryBilledCostUSD = 0;
   if (usage.inputTokens > 0 || usage.outputTokens > 0) {
     const glossaryModel = effGlossaryModel || 'unknown';
-    const glossaryPricing = getPricingForModel(glossaryModel, settings) || settings.pricing;
+    const glossaryPricing = withServiceTier(getPricingForModel(glossaryModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
     // v1.9.2: cache 命中折扣從 glossaryPricing.cachedDiscount 讀（預設 Gemini 90% off）；公式 lib/billing.js
     const { billedInputTokens, billedCostUSD } = computeBilling(usage, glossaryPricing, geminiCachedRate(glossaryPricing));
     glossaryBilledCostUSD = billedCostUSD;
@@ -2325,6 +2384,25 @@ async function handleExtractGlossaryCustomProvider(payload, sender) {
 // 快取（scanr_，key 由 caller 以 items 內容 hash 計算）→ API → 寫快取 → 記用量。
 // 對照結果是「同 payload 同結果」的確定性映射 → 續翻後重掃、重開同書都吃快取，
 // 不重複計費
+// ─── 訊息來源 / 網址白名單（code review 2026-11-15 B-6）───────────────
+// 會依訊息內容「對外發請求 / 開分頁」的 handler 用。content script 跑在網頁的 renderer 裡，
+// 那個 renderer 被攻陷時這些訊息可以被偽造；白名單把能做的事限制在功能本來就需要的範圍
+function isExtensionPageSender(sender) {
+  try {
+    const base = browser.runtime.getURL('');
+    return typeof sender?.url === 'string' && sender.url.startsWith(base);
+  } catch (_) { return false; }
+}
+function isDriveTimedtextUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && u.hostname === 'drive.google.com' && /^\/u\/\d+\/timedtext$/.test(u.pathname);
+  } catch (_) { return false; }
+}
+function isGoogleDocsMobileBasicUrl(url) {
+  return typeof url === 'string' && /^https:\/\/docs\.google\.com\/document\/d\/[A-Za-z0-9_-]+\/mobilebasic$/.test(url);
+}
+
 async function handleScanTermRenderings(payload, sender) {
   const settings = await getSettingsCached();
   if (!settings.apiKey) {
@@ -2347,7 +2425,7 @@ async function handleScanTermRenderings(payload, sender) {
   let scanBilledCostUSD = 0;
   if (usage.inputTokens > 0 || usage.outputTokens > 0) {
     const scanModel = (settings.glossary?.model || '').trim() || settings.geminiConfig?.model || 'unknown';
-    const scanPricing = getPricingForModel(scanModel, settings) || settings.pricing;
+    const scanPricing = withServiceTier(getPricingForModel(scanModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
     const { billedInputTokens, billedCostUSD } = computeBilling(usage, scanPricing, geminiCachedRate(scanPricing));
     scanBilledCostUSD = billedCostUSD;
     await usageDB.logTranslation({
@@ -2372,13 +2450,21 @@ async function handleScanTermRenderings(payload, sender) {
   return { renderings, usage: { ...usage, billedCostUSD: scanBilledCostUSD }, fromCache: false, _diag: _diag || null };
 }
 
-// ─── 快捷鍵 ────────────────────────────────────────────────
-// v1.4.12: 三個 preset 快捷鍵（Alt+A/S/D 預設，可在 chrome://extensions/shortcuts 改）。
+// ─── 快速鍵 ────────────────────────────────────────────────
+// v1.4.12: 三個 preset 快速鍵（Alt+A/S/D 預設，可在 chrome://extensions/shortcuts 改）。
 // 每個對應 translatePresets[slot-1]，由 content.js 依 preset.engine/model 派送。
 // v1.8.19: chrome://extensions/shortcuts 顯示順序由 command id 字典序決定，
 //   要讓「主要預設」排最前必須改 id 從「translate-preset-2」→「translate-preset-0」,
 //   storage 內仍維持 slot 1/2/3 編號，故 command id 0 → slot 2 mapping 寫死。
 const COMMAND_ID_TO_SLOT = { 0: 2, 1: 1, 3: 3 };
+// manifest 快速鍵的目標分頁：翻譯三鍵與 Alt+I 共用（單一資料源，見 lib/command-tab.js）。
+// QUERY_FOCUS 只問頂層 frame（frameId: 0），iframe 的 hasFocus() 不可搶答。
+function resolveCommandTab() {
+  return pickCommandTab({
+    query: (q) => browser.tabs.query(q),
+    sendMessage: (tabId, msg) => browser.tabs.sendMessage(tabId, msg, { frameId: 0 }),
+  });
+}
 browser.commands.onCommand.addListener(async (command) => {
   // 送到 Instapaper（Alt+I）：走背景 OAuth + fetch，回饋走 content toast。
   if (command === 'send-to-instapaper') {
@@ -2390,12 +2476,12 @@ browser.commands.onCommand.addListener(async (command) => {
   const cmdNum = Number(match[1]);
   const slot = COMMAND_ID_TO_SLOT[cmdNum];
   if (!slot) return;
-  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  const tab = await resolveCommandTab();
   if (!tab?.id) return;
-  // 在 chrome://、Chrome Web Store、新分頁等頁面按快捷鍵時，該 tab 沒有
+  // 在 chrome://、Chrome Web Store、新分頁等頁面按快速鍵時，該 tab 沒有
   // content script listening,sendMessage 會 reject:
   //   "Could not establish connection. Receiving end does not exist."
-  // 這是預期情境（使用者可能不小心按到快捷鍵），靜默吞掉即可，不讓它冒成
+  // 這是預期情境（使用者可能不小心按到快速鍵），靜默吞掉即可，不讓它冒成
   // uncaught promise rejection 污染 background.js 的錯誤面板。
   browser.tabs.sendMessage(tab.id, { type: 'TRANSLATE_PRESET', payload: { slot } }).catch(() => {});
 });
@@ -2429,7 +2515,7 @@ async function generateInstapaperSummary(text, sender) {
 
     // 記用量(對齊 handleExtractGlossary 的記帳:source 分流、cache 折扣換算 billed)
     if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
-      const pricing = getPricingForModel(INSTAPAPER_SUMMARY_MODEL, settings) || settings.pricing;
+      const pricing = withServiceTier(getPricingForModel(INSTAPAPER_SUMMARY_MODEL, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
       const { billedInputTokens, billedCostUSD } = computeBilling(usage, pricing, geminiCachedRate(pricing));
       try {
         await usageDB.logTranslation({
@@ -2456,10 +2542,10 @@ async function generateInstapaperSummary(text, sender) {
   }
 }
 
-// 送到 Instapaper 快捷鍵處理：取 active tab → 擷取頁面 HTML → 摘要 → OAuth 簽章 + fetch。
-// 回饋透過 INSTAPAPER_TOAST 訊息派給 content（快捷鍵無 popup）。
+// 送到 Instapaper 快速鍵處理：取目標分頁（resolveCommandTab）→ 擷取頁面 HTML → 摘要 → OAuth 簽章 + fetch。
+// 回饋透過 INSTAPAPER_TOAST 訊息派給 content（快速鍵無 popup）。
 async function handleSendToInstapaperCommand() {
-  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  const tab = await resolveCommandTab();
   if (!tab?.id) return;
   const toast = (status) =>
     browser.tabs.sendMessage(tab.id, { type: 'INSTAPAPER_TOAST', status }).catch(() => {});
@@ -2583,6 +2669,42 @@ async function runV2075PromptCacheClear(triggerLabel) {
 browser.runtime.onStartup?.addListener(() => { runV2075PromptCacheClear('onStartup'); });
 runV2075PromptCacheClear('sw-init');
 
+// v2.6.9 一次性 migration：文件翻譯的提示變動後，清掉舊提示產的文件翻譯快取。
+// 這一版文件翻譯的行內標記說明加了兩條規則（方括號引用編號逐字保留、連結標記不可用書名號
+// 包住或取代），cache key 不含提示文字，不清的話已翻過的文件升級後仍吐舊譯文。
+// 只清文件翻譯（'_doc' / '_oc_doc'），網頁 / 字幕 / Google MT / 術語表不動。
+const V269_DOC_CACHE_FLAG = '__shinkansen_v269_doc_cache_cleared';
+async function runV269DocCacheClear(triggerLabel) {
+  try {
+    const r = await cache.migrateClearDocTranslationCacheOnce(V269_DOC_CACHE_FLAG);
+    if (r.ranMigration) {
+      debugLog('info', 'cache', `v2.6.9 doc translation cache cleared (${triggerLabel})`, { cleared: r.cleared });
+    }
+  } catch (err) {
+    debugLog('warn', 'cache', 'v2.6.9 doc translation cache clear failed', { error: err && err.message, trigger: triggerLabel });
+  }
+}
+browser.runtime.onStartup?.addListener(() => { runV269DocCacheClear('onStartup'); });
+runV269DocCacheClear('sw-init');
+
+// v2.7.0 一次性 migration：清掉網頁翻譯與影片字幕的翻譯快取。
+// v2.6.1–v2.6.12 累積了一批會改變譯文的修正（日文短句誤判成簡體、佔位符漏寫時的還原、
+// 巢狀版面重複送翻、字幕選錯基礎語言等），cache key 不含這些修正，不清的話升級後
+// 已翻過的網頁與影片仍吐舊譯文。文件翻譯（'_doc' / '_oc_doc'）與術語表不動。
+const V270_PAGE_SUBTITLE_CACHE_FLAG = '__shinkansen_v270_page_subtitle_cache_cleared';
+async function runV270PageSubtitleCacheClear(triggerLabel) {
+  try {
+    const r = await cache.migrateClearPageAndSubtitleCacheOnce(V270_PAGE_SUBTITLE_CACHE_FLAG);
+    if (r.ranMigration) {
+      debugLog('info', 'cache', `v2.7.0 page / subtitle cache cleared (${triggerLabel})`, { cleared: r.cleared });
+    }
+  } catch (err) {
+    debugLog('warn', 'cache', 'v2.7.0 page / subtitle cache clear failed', { error: err && err.message, trigger: triggerLabel });
+  }
+}
+browser.runtime.onStartup?.addListener(() => { runV270PageSubtitleCacheClear('onStartup'); });
+runV270PageSubtitleCacheClear('sw-init');
+
 // 累計用量 path 合一（IndexedDB 為單一資料源）後，storage.local['usageStats'] 殘餘清掉
 browser.storage.local.remove('usageStats').catch(() => {});
 
@@ -2598,6 +2720,8 @@ browser.runtime.onInstalled.addListener(async ({ reason, previousVersion }) => {
   await runV198GoogleMtCacheClear('onInstalled');
   await runV2065EchoCacheClear('onInstalled');
   await runV2075PromptCacheClear('onInstalled');
+  await runV269DocCacheClear('onInstalled');
+  await runV270PageSubtitleCacheClear('onInstalled');
 
   // v1.6.5: CWS 自動更新到 major / minor 新版時，寫 welcomeNotice 讓使用者下次
   // 開 popup 或翻譯成功 toast 時看到「🎉 已升級至 vX.Y」+ 重大更新清單。
