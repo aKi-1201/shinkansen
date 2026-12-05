@@ -2,7 +2,7 @@
 // v1.0.4: 改為 ES module，從 lib/ 匯入共用常數與工具函式，消除重複程式碼。
 
 import { browser } from '../lib/compat.js';
-import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, DEFAULT_GLOSSARY_PROMPT, DEFAULT_SUBTITLE_SYSTEM_PROMPT, DEFAULT_FORBIDDEN_TERMS, isLegacyDefaultForbiddenTerms, TARGET_LANGUAGES, UI_LANGUAGES, getEffectiveSystemPrompt, getEffectiveSubtitleSystemPrompt, getEffectiveGlossaryPrompt, isPromptUnchangedFromDefault, isPromptUnchangedFromAnyTargetDefault, LOCAL_SETTINGS_KEYS, migrateLargeKeysToLocalIfNeeded, overlayLocalSettings, splitSettingsPatch } from '../lib/storage.js';
+import { API_TIERS, DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, DEFAULT_GLOSSARY_PROMPT, DEFAULT_SUBTITLE_SYSTEM_PROMPT, DEFAULT_FORBIDDEN_TERMS, isLegacyDefaultForbiddenTerms, TARGET_LANGUAGES, UI_LANGUAGES, getEffectiveSystemPrompt, getEffectiveSubtitleSystemPrompt, getEffectiveGlossaryPrompt, isPromptUnchangedFromDefault, isPromptUnchangedFromAnyTargetDefault, LOCAL_SETTINGS_KEYS, migrateLargeKeysToLocalIfNeeded, overlayLocalSettings, splitSettingsPatch } from '../lib/storage.js';
 import { formatTokens, formatUSD, formatMoney, parseUserNum, buildUsageCsvFilename, formatYmdHms, resolveDisplayCurrency } from '../lib/format.js';
 import { sanitizeImport as sanitizeImportImpl, importChangesCustomProviderOrigin, mergeImportOverCurrent, isDifferentOrigin, IMPORT_MERGE_KEYS } from './import-sanitize.js';
 import { isWorthNotifying, buildUpdateDownloadUrl } from '../lib/update-check.js'; // v1.6.5
@@ -81,8 +81,7 @@ const $ = (id) => document.getElementById(id);
 const MODEL_OVERRIDE_FIELDS = [
   { model: 'gemini-3.1-flash-lite', input: 'override-lite-input',   output: 'override-lite-output',   discount: 'override-lite-discount' },
   { model: 'gemini-3.5-flash-lite', input: 'override-lite35-input', output: 'override-lite35-output', discount: 'override-lite35-discount' },
-  { model: 'gemini-3-flash-preview', input: 'override-flash-input', output: 'override-flash-output',  discount: 'override-flash-discount' },
-  { model: 'gemini-3.8-flash',      input: 'override-flash38-input', output: 'override-flash38-output', discount: 'override-flash38-discount' },
+  { model: 'gemini-4-hydrogen',     input: 'override-hydrogen-input', output: 'override-hydrogen-output', discount: 'override-hydrogen-discount' },
 ];
 
 // 翻譯目標語言已從 options 搬到 popup(v1.9.16),options 不再有 #targetLanguage
@@ -94,6 +93,12 @@ let _currentTargetLang = DEFAULT_SETTINGS.targetLanguage;
 // 否則每次 load() 疊一個 storage.onChanged listener → 切語言 callback 跑 N 次
 // (連帶 refreshExchangeRateDisplay 的 sendMessage 放大)。此旗標確保只訂閱一次。
 let _uiLangChangeSubscribed = false;
+
+// 免費層時在計價表上方說明「費用記 $0、單價只在付費層用」
+function updateFreeTierPricingNote() {
+  const note = $('free-tier-pricing-note');
+  if (note) note.hidden = $('apiTier').value !== 'free';
+}
 
 async function load() {
   const saved = await browser.storage.sync.get(null);
@@ -110,6 +115,8 @@ async function load() {
     apiKey: localApiKey,
   };
   $('apiKey').value = s.apiKey;
+  $('apiTier').value = API_TIERS.includes(s.apiTier) ? s.apiTier : DEFAULTS.apiTier;
+  updateFreeTierPricingNote();
   // v1.9.16:翻譯目標語言 picker 已搬到 popup,options 內不再有 #targetLanguage element。
   // 仍需要「當前 target」決定 prompt textarea / 語言偵測 label / 禁用詞表預設,
   // 改成讀進 module-level _currentTargetLang(saved 不在合法集合 → DEFAULT_SETTINGS.targetLanguage)。
@@ -1093,6 +1100,7 @@ async function _saveImpl() {
   // options「儲存設定」不寫此欄位避免回灌 stale 值(使用者在 options 開著時於 popup 改 target,
   // 然後在 options 按儲存設定 — 不該把 _currentTargetLang module 變數寫回)。
   const settings = {
+    apiTier: API_TIERS.includes($('apiTier').value) ? $('apiTier').value : DEFAULTS.apiTier,
     geminiConfig: {
       model: existingModel,
       serviceTier: $('serviceTier').value,
@@ -1704,6 +1712,7 @@ function markDirty() {
 // 監聽設定分頁與 Gemini 分頁內所有 input / select / textarea 的變更
 document.getElementById('tab-settings').addEventListener('input', markDirty);
 document.getElementById('tab-settings').addEventListener('change', markDirty);
+$('apiTier').addEventListener('change', updateFreeTierPricingNote);
 document.getElementById('tab-gemini').addEventListener('input', markDirty);
 document.getElementById('tab-gemini').addEventListener('change', markDirty);
 document.getElementById('tab-glossary').addEventListener('input', markDirty);

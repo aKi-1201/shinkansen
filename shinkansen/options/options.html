@@ -80,6 +80,16 @@
         <div id="test-api-key-result" class="api-test-result" hidden></div>
         <small class="muted" data-i18n-html="options.apiKey.hint.html">還沒有 API Key？<a href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener">到 Google AI Studio 免費建立</a>（登入 → Create API key → Create key → 複製貼上），或看 <a href="https://github.com/jimmysu0309/shinkansen/blob/main/docs/API-KEY-SETUP.md" target="_blank" rel="noopener">詳細教學</a></small>
       </label>
+      <label>
+        <span data-i18n="options.apiTier.label">AI Studio 帳號層級</span>
+        <select id="apiTier">
+          <option value="free" data-i18n="options.apiTier.free">免費層（Free）</option>
+          <option value="tier1" data-i18n="options.apiTier.tier1">Tier 1（已綁定帳單）</option>
+          <option value="tier2" data-i18n="options.apiTier.tier2">Tier 2</option>
+          <option value="tier3" data-i18n="options.apiTier.tier3">Tier 3</option>
+        </select>
+        <small class="muted" data-i18n="options.apiTier.hint">免費層會依各模型的免費額度先排隊限速（3.5／3.1 Flash-Lite 每分鐘 15 次、4 Hydrogen 每分鐘 5 次），翻譯費用一律記為 $0；付費層不事先限速，撞到上限時自動等待重試</small>
+      </label>
     </section>
 
     <!-- 送到 Instapaper：把翻譯後的整頁存進使用者自己的 Instapaper 帳號 -->
@@ -177,8 +187,7 @@
             <select id="preset-model-2">
               <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（$0.25 / $1.50）</option>
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（$0.30 / $2.50）</option>
-              <option value="gemini-3-flash-preview">gemini-3-flash-preview（$0.50 / $3.00）</option>
-              <option value="gemini-3.8-flash">gemini-3.8-flash（$0.75 / $3.75）</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen（$1.50 / $7.50）</option>
             </select>
           </label>
         </div>
@@ -208,8 +217,7 @@
             <select id="preset-model-1">
               <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（$0.25 / $1.50）</option>
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（$0.30 / $2.50）</option>
-              <option value="gemini-3-flash-preview">gemini-3-flash-preview（$0.50 / $3.00）</option>
-              <option value="gemini-3.8-flash">gemini-3.8-flash（$0.75 / $3.75）</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen（$1.50 / $7.50）</option>
             </select>
           </label>
         </div>
@@ -239,8 +247,7 @@
             <select id="preset-model-3">
               <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（$0.25 / $1.50）</option>
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（$0.30 / $2.50）</option>
-              <option value="gemini-3-flash-preview">gemini-3-flash-preview（$0.50 / $3.00）</option>
-              <option value="gemini-3.8-flash">gemini-3.8-flash（$0.75 / $3.75）</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen（$1.50 / $7.50）</option>
             </select>
           </label>
         </div>
@@ -497,6 +504,7 @@
         Preset 翻譯的計價優先順序：覆蓋值 → 內建表。單位皆為「每 1M tokens 的美金價格」
       </p>
 
+      <p class="muted" id="free-tier-pricing-note" style="font-size: 13px;" data-i18n="options.apiTier.pricingNote" hidden>目前選擇免費層：翻譯費用一律記為 $0，下面的單價只在切換到付費層級後使用</p>
       <div class="model-pricing-overrides">
         <div class="model-pricing-row" data-model="gemini-3.1-flash-lite">
           <div class="model-pricing-label">
@@ -518,25 +526,15 @@
           <input type="number" id="override-lite35-output" step="0.01" min="0" placeholder="2.50" data-i18n-attr-aria-label="options.gemini.pricing.override.lite35OutputAria" aria-label="Flash Lite 3.5 output 覆蓋">
           <input type="number" id="override-lite35-discount" step="1" min="0" max="100" placeholder="0" data-i18n-attr-aria-label="options.gemini.pricing.override.lite35DiscountAria" aria-label="Flash Lite 3.5 cache hit discount %" class="cached-discount-input">
         </div>
-        <div class="model-pricing-row" data-model="gemini-3-flash-preview">
+        <div class="model-pricing-row" data-model="gemini-4-hydrogen">
           <div class="model-pricing-label">
-            <strong>Flash</strong>
-            <small class="muted model-id">gemini-3-flash-preview</small>
-            <small class="muted" data-i18n="options.gemini.pricing.flash.builtin">內建 $0.50 / $3.00</small>
+            <strong>4 Hydrogen</strong>
+            <small class="muted model-id">gemini-4-hydrogen</small>
+            <small class="muted">內建 $1.50 / $7.50</small>
           </div>
-          <input type="number" id="override-flash-input" step="0.01" min="0" placeholder="0.50" data-i18n-attr-aria-label="options.gemini.pricing.override.flashInputAria" aria-label="Flash input 覆蓋">
-          <input type="number" id="override-flash-output" step="0.01" min="0" placeholder="3.00" data-i18n-attr-aria-label="options.gemini.pricing.override.flashOutputAria" aria-label="Flash output 覆蓋">
-          <input type="number" id="override-flash-discount" step="1" min="0" max="100" placeholder="90" data-i18n-attr-aria-label="options.gemini.pricing.override.flashDiscountAria" aria-label="Flash cache hit discount %" class="cached-discount-input">
-        </div>
-        <div class="model-pricing-row" data-model="gemini-3.8-flash">
-          <div class="model-pricing-label">
-            <strong>Flash 3.8</strong>
-            <small class="muted model-id">gemini-3.8-flash</small>
-            <small class="muted" data-i18n="options.gemini.pricing.flash38.builtin">內建 $0.75 / $3.75（2026 促銷價）</small>
-          </div>
-          <input type="number" id="override-flash38-input" step="0.01" min="0" placeholder="0.75" data-i18n-attr-aria-label="options.gemini.pricing.override.flash38InputAria" aria-label="Flash 3.8 input 覆蓋">
-          <input type="number" id="override-flash38-output" step="0.01" min="0" placeholder="3.75" data-i18n-attr-aria-label="options.gemini.pricing.override.flash38OutputAria" aria-label="Flash 3.8 output 覆蓋">
-          <input type="number" id="override-flash38-discount" step="1" min="0" max="100" placeholder="90" data-i18n-attr-aria-label="options.gemini.pricing.override.flash38DiscountAria" aria-label="Flash 3.8 cache hit discount %" class="cached-discount-input">
+          <input type="number" id="override-hydrogen-input" step="0.01" min="0" placeholder="1.50" aria-label="4 Hydrogen input 覆蓋">
+          <input type="number" id="override-hydrogen-output" step="0.01" min="0" placeholder="7.50" aria-label="4 Hydrogen output 覆蓋">
+          <input type="number" id="override-hydrogen-discount" step="1" min="0" max="100" placeholder="95" aria-label="4 Hydrogen cache hit discount %" class="cached-discount-input">
         </div>
       </div>
       <p class="muted" style="font-size: 12px; margin-top: 6px;" data-i18n-html="options.gemini.pricing.cachedDiscountHint.html">
@@ -578,7 +576,7 @@
             <option value="STANDARD" data-i18n="options.gemini.params.tierStandard">Standard（原價）</option>
             <option value="PRIORITY" data-i18n="options.gemini.params.tierPriority">Priority（優先，更貴）</option>
           </select>
-          <small class="muted" data-i18n="options.gemini.params.tierHint">注意：Service Tier 僅較新模型支援（如 gemini-3-flash-preview），舊模型請用「預設」避免錯誤</small>
+          <small class="muted" data-i18n="options.gemini.params.tierHint">注意：Service Tier 僅較新模型支援（如 gemini-4-hydrogen），舊模型請用「預設」避免錯誤</small>
         </label>
         <label>
           Max Output Tokens
@@ -703,8 +701,6 @@
         <span data-i18n="options.glossary.auto.modelLabel">術語擷取模型</span>
         <select id="glossaryModel">
           <option value="gemini-3.1-flash-lite" data-i18n="options.glossary.auto.modelLite">Gemini 3.1 Flash Lite（預設，快又便宜）</option>
-          <option value="gemini-3-flash-preview" data-i18n="options.glossary.auto.modelFlash">Gemini 3 Flash（較慢但語意理解較強）</option>
-          <option value="gemini-3.8-flash" data-i18n="options.glossary.auto.modelPro">Gemini 3.8 Flash（$0.75 / $3.75）</option>
           <option value="" data-i18n="options.glossary.auto.modelSame">與主翻譯模型相同</option>
         </select>
         <small class="muted" data-i18n="options.glossary.auto.modelHint">術語擷取是任務簡單的單次請求，Flash Lite 通常已夠用，且比 Flash 快 1.5-3 倍、便宜 5 倍</small>
@@ -1196,8 +1192,6 @@
               <option value="" data-i18n="options.yt.gemini.modelSame">（與網頁翻譯主要預設相同）</option>
               <option value="gemini-3.1-flash-lite" data-i18n="options.yt.gemini.modelLite">gemini-3.1-flash-lite（$0.25 / $1.50）— 便宜，字幕品質足夠</option>
               <option value="gemini-3.5-flash-lite" data-i18n="options.yt.gemini.modelLite35">gemini-3.5-flash-lite（$0.30 / $2.50）— 預設，額度用完自動切 3.1</option>
-              <option value="gemini-3-flash-preview" data-i18n="options.yt.gemini.modelFlash">gemini-3-flash-preview（$0.50 / $3.00）— 推薦</option>
-              <option value="gemini-3.8-flash" data-i18n="options.yt.gemini.modelPro">gemini-3.8-flash（$0.75 / $3.75）</option>
             </select>
             <small class="muted" data-i18n="options.yt.gemini.modelHint">選擇模型後，下方計價會自動帶入參考價；你也可以手動修改</small>
           </label>

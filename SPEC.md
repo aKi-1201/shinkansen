@@ -117,9 +117,10 @@ API key 一律走 `x-goog-api-key` request header，不放 URL query string（�
 
 ### 3.5 429 與重試處理
 
-預設值以 Google AI Studio 免費層（`gemini-3.5-flash-lite`：15 RPM / 250k TPM / 500 RPD）為準：
+依設定頁 API Key 下方的「AI Studio 帳號層級」（`apiTier`：free / tier1 / tier2 / tier3，預設 free）決定節流與費用顯示：
 
-- **事前節流**（`lib/rate-limiter.js`，`apiRateLimit`，預設 13 RPM / 225k TPM）：依模型分開的 60 秒滑動視窗，涵蓋所有 Gemini 請求（翻譯、字幕、文件、術語表、摘要），額度不足時排隊，最多等 80 秒
+- **事前節流**（`lib/rate-limiter.js`）：只有免費層啟用，依模型分開的 60 秒滑動視窗，上限取免費額度的 90%（`FREE_TIER_LIMITS`：3.5 / 3.1 Flash-Lite 15 RPM、250k TPM、500 RPD → 13 RPM / 225k TPM；4 Hydrogen 5 RPM、250k TPM、20 RPD → 4 RPM / 225k TPM；表外模型比照 3.5 Flash-Lite），涵蓋所有 Gemini 請求，額度不足時排隊、最多等 80 秒。付費層官方未公開各模型限速，且額度高得多，不事先節流，只靠 429 退避與備援模型
+- **免費層費用**：所有 Gemini 計費點（翻譯、字幕、文件、術語表、摘要）的單價記為 0，toast 與用量紀錄顯示 $0，token 數照記；付費層照內建表 / 覆蓋值並套 service tier 倍率
 - **429 處理**：`Retry-After` header 或 body 的 `RetryInfo.retryDelay`（等待上限 30 秒），都沒有則指數退避（上限 8 秒）
 - 重試上限 `maxRetries`（預設 3，options「效能調校」可調）
 - 併發由 `maxConcurrentBatches` 限制（預設 3）
@@ -483,7 +484,7 @@ shinkansen/
   "maxUnitsPerBatch": 40,
   "maxCharsPerBatch": 7000,
   "maxTranslateUnits": 1000,
-  "apiRateLimit": { "enabled": true, "rpm": 13, "tpm": 225000 },
+  "apiTier": "free",
   "modelFallback": { "enabled": true, "from": "gemini-3.5-flash-lite", "to": "gemini-3.1-flash-lite" },
   "partialMode": { "enabled": false, "maxUnits": 25 },
   "toastOpacity": 0.7,
@@ -495,7 +496,7 @@ shinkansen/
   "translationMarkStyle": "tint",
   "dualAccentColor": "auto",
   "translatePresets": [
-    { "slot": 1, "engine": "gemini", "model": "gemini-3.8-flash", "label": "Flash" },
+    { "slot": 1, "engine": "gemini", "model": "gemini-4-hydrogen", "label": "4 Hydrogen" },
     { "slot": 2, "engine": "gemini", "model": "gemini-3.5-flash-lite", "label": "Flash Lite" },
     { "slot": 3, "engine": "google", "model": null, "label": "Google MT" }
   ],

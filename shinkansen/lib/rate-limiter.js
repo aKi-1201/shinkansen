@@ -71,8 +71,9 @@ export class SlidingWindowRateLimiter {
 
   /**
    * 套用設定（值相同即 no-op）。cfg 為 null / undefined 時維持現狀而非關閉，
-   * 真正的關閉會以 { enabled: false } 傳進來。
-   * @param {{enabled?: boolean, rpm?: number, tpm?: number}|null|undefined} cfg
+   * 真正的關閉會以 { enabled: false } 傳進來。rpm / tpm 是預設上限，perModel 依模型覆蓋
+   * （免費層各模型額度不同，例如 Hydrogen 每分鐘只有 5 次）。
+   * @param {{enabled?: boolean, rpm?: number, tpm?: number, perModel?: Object<string, {rpm?: number, tpm?: number}>}|null|undefined} cfg
    */
   configure(cfg) {
     if (cfg == null || typeof cfg !== 'object') return;
@@ -80,10 +81,21 @@ export class SlidingWindowRateLimiter {
     this._enabled = cfg.enabled === true;
     this._rpm = this._enabled ? toLimit(cfg.rpm) : 0;
     this._tpm = this._enabled ? toLimit(cfg.tpm) : 0;
+    this._perModel = {};
+    if (this._enabled && cfg.perModel && typeof cfg.perModel === 'object') {
+      for (const [model, l] of Object.entries(cfg.perModel)) {
+        this._perModel[model] = { rpm: toLimit(l?.rpm), tpm: toLimit(l?.tpm) };
+      }
+    }
   }
 
   get active() {
-    return this._enabled && (this._rpm > 0 || this._tpm > 0);
+    return this._enabled && (this._rpm > 0 || this._tpm > 0
+      || Object.values(this._perModel || {}).some((l) => l.rpm > 0 || l.tpm > 0));
+  }
+
+  _limitsFor(model) {
+    return this._perModel?.[model] || { rpm: this._rpm, tpm: this._tpm };
   }
 
   /**
@@ -98,6 +110,8 @@ export class SlidingWindowRateLimiter {
   async acquire(model, estTokens = 0, { signal } = {}) {
     if (!this.active) return NOOP_TICKET;
     const key = model || 'unknown';
+    const limits = this._limitsFor(key);
+    if (!(limits.rpm > 0 || limits.tpm > 0)) return NOOP_TICKET;
     const deadline = Date.now() + MAX_WAIT_MS;
     const prev = this._chains.get(key) || Promise.resolve();
     const admitted = prev.then(() => this._admit(key, estTokens, deadline, signal));
@@ -120,16 +134,16 @@ export class SlidingWindowRateLimiter {
   }
 
   /** 還要等多久才有額度，0 = 現在就可以送。兩個維度都要滿足，取較長者。 */
-  _waitMs(entries, now, estTokens) {
+  _waitMs(entries, now, estTokens, { rpm, tpm }) {
     let wait = 0;
-    if (this._rpm > 0 && entries.length >= this._rpm) {
-      const pivot = entries[entries.length - this._rpm];
+    if (rpm > 0 && entries.length >= rpm) {
+      const pivot = entries[entries.length - rpm];
       wait = Math.max(wait, pivot.ts + WINDOW_MS - now);
     }
-    if (this._tpm > 0 && estTokens > 0 && estTokens < this._tpm) {
+    if (tpm > 0 && estTokens > 0 && estTokens < tpm) {
       let used = 0;
       for (const e of entries) used += e.tokens;
-      const needFree = used + estTokens - this._tpm;
+      const needFree = used + estTokens - tpm;
       if (needFree > 0) {
         let freed = 0;
         for (const e of entries) {
@@ -151,18 +165,19 @@ export class SlidingWindowRateLimiter {
       if (signal?.aborted) return NOOP_TICKET;
       const now = Date.now();
       const entries = this._prunedWindow(key, now);
-      const wait = this._waitMs(entries, now, estTokens);
+      const limits = this._limitsFor(key);
+      const wait = this._waitMs(entries, now, estTokens, limits);
       if (wait <= 0) break;
       if (now >= deadline) {
         debugLog('warn', 'api', 'rate limit wait timed out, letting request through', {
-          limiter: this._name, model: key, rpm: this._rpm, tpm: this._tpm,
+          limiter: this._name, model: key, rpm: limits.rpm, tpm: limits.tpm,
         });
         break;
       }
       if (!logged) {
         logged = true;
         debugLog('info', 'api', 'rate limit throttling request', {
-          limiter: this._name, model: key, rpm: this._rpm, tpm: this._tpm,
+          limiter: this._name, model: key, rpm: limits.rpm, tpm: limits.tpm,
           inWindow: entries.length, estTokens, waitMs: wait,
         });
       }

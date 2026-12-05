@@ -31,6 +31,14 @@ import { planStreamingPartialReuse } from './lib/stream-reuse.js'; // v1.10.61: 
 import { convertZhBatch, ZH_CONVERT_DIRECTIONS } from './lib/zh-convert.js'; // 簡繁本地互轉（OpenCC 字典，lazy load）
 import './lib/domain-utils.js'; // UMD 副作用載入（掛 globalThis.__SKDomain）：網域術語表 byDomain 比對走與白名單同一份規則
 
+// Gemini 計費單價的最後一關（5 個 Gemini 計費點共用）。免費層實際不收費：toast 與用量紀錄的
+// 費用一律記 $0（token 數照記）；付費層照內建表 / 覆蓋值並套 service tier 倍率。
+const FREE_TIER_PRICING = Object.freeze({ inputPerMTok: 0, outputPerMTok: 0, cachedDiscount: 0 });
+function geminiPricingFor(settings, pricing, serviceTier) {
+  if (settings?.apiTier === 'free') return FREE_TIER_PRICING;
+  return withServiceTier(pricing, serviceTier);
+}
+
 // instapaper-keys.js（gitignored）的 consumer 金鑰載入。
 // 不能用 dynamic import()：MV3 service worker 禁止 dynamic import（實測 throw
 // "import() is disallowed on ServiceWorkerGlobalScope"），這正是「popup 送得出去、
@@ -147,7 +155,7 @@ _registerAlarm('exchange-rate-fetch', () => {
 // 「預設模型」對映：四指 tap / Alt+S / 工具列按鈕全走 translatePresets slot 2，
 // 所以把選的 engine+model 寫進 slot 2 那組 preset（不是切 autoTranslateSlot）。
 const HOST_MODEL_PRESETS = {
-  flash:  { engine: 'gemini', model: 'gemini-3.8-flash' },
+  flash:  { engine: 'gemini', model: 'gemini-4-hydrogen' },
   lite:   { engine: 'gemini', model: 'gemini-3.1-flash-lite' },
   google: { engine: 'google', model: null },
 };
@@ -1596,7 +1604,7 @@ async function handleTranslateStream(payload, sender, streamId, tabId, opts = {}
   if (!effectivePricing && overrides.model) effectivePricing = getPricingForModel(overrides.model, settings);
   if (!effectivePricing) effectivePricing = settings.pricing;
   // 費用依這次請求送出的 service tier 計（Flex 半價 / Priority 1.8 倍，lib/billing.js）
-  effectivePricing = withServiceTier(effectivePricing, effectiveSettings.geminiConfig?.serviceTier);
+  effectivePricing = geminiPricingFor(settings, effectivePricing, effectiveSettings.geminiConfig?.serviceTier);
 
   // 失敗路徑記帳（v1.10.46 批次 2-5 streaming 版）：中途失敗 / 取消 / hadMismatch 丟棄結果時，
   // SSE 已解析出的 usage 是已付費 token，content 端不會發 LOG_USAGE（error 路徑）或會在累計前
@@ -1855,7 +1863,7 @@ async function handleTranslate(payload, sender, geminiOverrides = {}, pricingOve
     effectivePricing = settings.pricing;
   }
   // 費用依這次請求送出的 service tier 計（Flex 半價 / Priority 1.8 倍，lib/billing.js）
-  effectivePricing = withServiceTier(effectivePricing, effectiveSettings.geminiConfig?.serviceTier);
+  effectivePricing = geminiPricingFor(settings, effectivePricing, effectiveSettings.geminiConfig?.serviceTier);
 
   // 術語表 / 禁用詞 / cache key / 快取 / API / echo 過濾 / 寫快取 / 計費 / 落地 / 合併：共用 pipeline
   return pipeline.runTranslatePipeline({
@@ -1919,7 +1927,7 @@ async function fetchWithTimeout(url, init = {}, timeoutMs = 15000) {
 
 async function testGeminiKey(payload) {
   const apiKey = (payload?.apiKey || '').trim();
-  const model = (payload?.model || 'gemini-3.8-flash').trim();
+  const model = (payload?.model || 'gemini-3.5-flash-lite').trim();
   // 2026-10-07 code review P2-5：測試結果文案不在背景寫死繁中——失敗走既有 error code 協定
   //（codedError → errorFields，options 端 bgErrorMessage 查 error.bg.* 八語），成功回 code + params
   //（options 端 _t 組 options.action.connectOk*）。provider 回的英文 error.message 仍原樣傳 message
@@ -2269,7 +2277,7 @@ async function handleExtractGlossary(payload, sender) {
   let glossaryBilledCostUSD = 0;
   if (usage.inputTokens > 0 || usage.outputTokens > 0) {
     const glossaryModel = effGlossaryModel || 'unknown';
-    const glossaryPricing = withServiceTier(getPricingForModel(glossaryModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
+    const glossaryPricing = geminiPricingFor(settings, getPricingForModel(glossaryModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
     // v1.9.2: cache 命中折扣從 glossaryPricing.cachedDiscount 讀（預設 Gemini 90% off）；公式 lib/billing.js
     const { billedInputTokens, billedCostUSD } = computeBilling(usage, glossaryPricing, geminiCachedRate(glossaryPricing));
     glossaryBilledCostUSD = billedCostUSD;
@@ -2425,7 +2433,7 @@ async function handleScanTermRenderings(payload, sender) {
   let scanBilledCostUSD = 0;
   if (usage.inputTokens > 0 || usage.outputTokens > 0) {
     const scanModel = (settings.glossary?.model || '').trim() || settings.geminiConfig?.model || 'unknown';
-    const scanPricing = withServiceTier(getPricingForModel(scanModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
+    const scanPricing = geminiPricingFor(settings, getPricingForModel(scanModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
     const { billedInputTokens, billedCostUSD } = computeBilling(usage, scanPricing, geminiCachedRate(scanPricing));
     scanBilledCostUSD = billedCostUSD;
     await usageDB.logTranslation({
@@ -2515,7 +2523,7 @@ async function generateInstapaperSummary(text, sender) {
 
     // 記用量(對齊 handleExtractGlossary 的記帳:source 分流、cache 折扣換算 billed)
     if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
-      const pricing = withServiceTier(getPricingForModel(INSTAPAPER_SUMMARY_MODEL, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
+      const pricing = geminiPricingFor(settings, getPricingForModel(INSTAPAPER_SUMMARY_MODEL, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
       const { billedInputTokens, billedCostUSD } = computeBilling(usage, pricing, geminiCachedRate(pricing));
       try {
         await usageDB.logTranslation({

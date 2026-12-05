@@ -21,24 +21,15 @@ export const MODEL_PRICING = {
   // v2.0.64:官方定價頁明示 3.5 Flash-Lite 不提供 context caching → cachedDiscount 0
   // (API 不會回報 cached tokens,設 0 讓萬一出現的 cached 部分照全價計,不虛報折扣)
   'gemini-3.5-flash-lite': { inputPerMTok: 0.30, outputPerMTok: 2.50, cachedDiscount: 0 },
-  'gemini-3-flash-preview':        { inputPerMTok: 0.50, outputPerMTok: 3.00, cachedDiscount: DEFAULT_GEMINI_CACHED_DISCOUNT },
-  // v2.0.64:gemini-3.5-flash 下架(遷移至 3.6-flash);2026-08-20:gemini-3.6-flash 下架
-  // (遷移至 3.7-flash);2026-09-03:gemini-3.7-flash 下架
-  // (migrateGemini37FlashModelIfNeeded 遷移至 3.8-flash;歷史用量費用寫入當下已存
-  // billedCostUSD,不受查表影響)。
-  // gemini-3.8-flash：此列是 2027-01-01 起的正式價 $1.50 / $7.50；2026-12-31 以前的
-  // 促銷價 $0.75 / $3.75 在下方 MODEL_PRICING_PROMOS，由 getBuiltInPricing 依日期切換
-  // （code review 2026-11-15 B-3，官方定價頁 2026-11-15 再確認兩組數字）。
-  // context cache 為 input 的 10%（促銷期 $0.075、之後 $0.15）→ 折扣走 DEFAULT。
-  'gemini-3.8-flash':              { inputPerMTok: 1.50, outputPerMTok: 7.50, cachedDiscount: DEFAULT_GEMINI_CACHED_DISCOUNT },
+  // 個人 fork 模型清單（2026-12）：gemini-3-flash-preview、gemini-3.8-flash 棄用（storage.js
+  // migrateRetiredGeminiModels 把舊設定遷走；歷史用量費用寫入當下已存 billedCostUSD，不受查表影響）。
+  // gemini-4-hydrogen：官方定價頁 $1.50 / $7.50，implicit cache $0.075 = input 的 5% → 折扣 0.95。
+  'gemini-4-hydrogen':     { inputPerMTok: 1.50, outputPerMTok: 7.50, cachedDiscount: 0.95 },
 };
 
 // 有期限的促銷價：endsAtMs 之前用這裡的單價，之後回 MODEL_PRICING 的正式價。
-// 3.8-flash 促銷到 2026-12-31（官方未註明時區，取太平洋時間當日結束 = 2027-01-01 08:00 UTC）。
-// 促銷結束後這筆可留著（歷史 + isExpiredPromoPricing 辨識舊的自動帶入值），不必趕著刪。
-export const MODEL_PRICING_PROMOS = {
-  'gemini-3.8-flash': { endsAtMs: Date.UTC(2027, 0, 1, 8), inputPerMTok: 0.75, outputPerMTok: 3.75 },
-};
+// 目前清單中的模型都沒有促銷價（原本唯一的 gemini-3.8-flash 已棄用）。
+export const MODEL_PRICING_PROMOS = {};
 
 /**
  * 某時間點生效的內建計價（促銷期內回促銷價）。查不到回 null。

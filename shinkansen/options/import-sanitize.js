@@ -14,7 +14,7 @@
 // @param {object} [SC]  lib/shortcut-utils.js 的 helper（customShortcuts 消毒用）；
 //   options 頁預設拿 window.__SKShortcuts，node 端 spec 用 createRequire 傳入
 // @returns {{ clean: object, warnings: string[] }}
-import { TARGET_LANGUAGES, UI_LANGUAGES } from '../lib/storage.js';
+import { TARGET_LANGUAGES, UI_LANGUAGES, API_TIERS } from '../lib/storage.js';
 
 export function sanitizeImport(raw, _t, SC = globalThis.__SKShortcuts) {
   const clean = {};
@@ -33,7 +33,7 @@ export function sanitizeImport(raw, _t, SC = globalThis.__SKShortcuts) {
     maxUnitsPerBatch:    { type: 'number', min: 1, max: 100, int: true },
     maxCharsPerBatch:    { type: 'number', min: 500, max: 20000, int: true },
     maxTranslateUnits:   { type: 'number', min: 0, max: 10000, int: true },
-    apiRateLimit:        { type: 'object' }, // { enabled, rpm, tpm }（值由 rate-limiter.configure 把關）
+    apiTier:             { type: 'string', oneOf: API_TIERS }, // AI Studio 帳號層級（決定節流與免費層 $0）
     modelFallback:       { type: 'object' }, // { enabled, from, to }
     toastAutoHide:       { type: 'boolean' },
     popupButtonSlot:     { type: 'number', min: 1, max: 3, int: true }, // v1.6.6

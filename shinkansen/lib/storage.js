@@ -604,6 +604,39 @@ export function getEffectiveAsrSubtitleSystemPrompt(targetLang, sourceLang = 'en
 // 額度用完自動切到 3.1 Flash-Lite（配額 per model，兩個模型各有各的額度）。
 export const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+// 網頁翻譯「預設 2」（translatePresets slot 1）
+export const SECOND_GEMINI_MODEL = 'gemini-4-hydrogen';
+// 棄用、不再出現在任何選單的模型（migrateRetiredGeminiModels 會把舊設定遷走）
+export const RETIRED_GEMINI_MODELS = ['gemini-3-flash-preview', 'gemini-3.8-flash'];
+
+// AI Studio 帳號層級。付費層官方沒有公開各模型的限速表（只在 AI Studio 的 Rate Limit 頁面），
+// 且額度遠高於免費層，所以只有免費層事先節流，付費層只靠 429 退避與備援模型。
+export const API_TIERS = ['free', 'tier1', 'tier2', 'tier3'];
+// 免費層各模型額度（使用者 2026-12 從 AI Studio Rate Limit 頁面查得）。RPD 不在 client 端節流，
+// 用完時由 model-fallback 處理，列在這裡供參考。
+export const FREE_TIER_LIMITS = {
+  'gemini-3.5-flash-lite': { rpm: 15, tpm: 250_000, rpd: 500 },
+  'gemini-3.1-flash-lite': { rpm: 15, tpm: 250_000, rpd: 500 },
+  'gemini-4-hydrogen':     { rpm: 5,  tpm: 250_000, rpd: 20 },
+};
+// 表上沒有的模型（使用者自填的模型 ID）比照主模型
+const FREE_TIER_DEFAULT_LIMIT = FREE_TIER_LIMITS[PRIMARY_GEMINI_MODEL];
+// 只用額度的 90%：留餘量給網路抖動與重試（15 RPM → 13、5 RPM → 4、250k TPM → 225k）
+const FREE_TIER_MARGIN = 0.9;
+
+/** 依層級算出 rate-limiter 的設定（{ enabled, rpm, tpm, perModel }）。 */
+export function rateLimitForTier(tier) {
+  if (tier !== 'free') return { enabled: false, rpm: 0, tpm: 0, perModel: {} };
+  const scale = ({ rpm, tpm }) => ({
+    rpm: Math.max(1, Math.floor(rpm * FREE_TIER_MARGIN)),
+    tpm: Math.floor(tpm * FREE_TIER_MARGIN),
+  });
+  return {
+    enabled: true,
+    ...scale(FREE_TIER_DEFAULT_LIMIT),
+    perModel: Object.fromEntries(Object.entries(FREE_TIER_LIMITS).map(([m, l]) => [m, scale(l)])),
+  };
+}
 
 export const DEFAULT_SETTINGS = {
   apiKey: '',
@@ -752,14 +785,10 @@ export const DEFAULT_SETTINGS = {
   // v1.0.1: 單頁翻譯段落數上限。超大頁面（如維基百科長條目）超過此上限時截斷。
   // 設為 0 表示不限制。
   maxTranslateUnits: 1000,
-  // 事前節流（lib/rate-limiter.js）：送出前先過閘，超過就排隊，不等撞到 429 才退避。依模型
-  // 分開計算，涵蓋所有 Gemini 請求，自訂模型不受影響。值取免費層額度的約 87-90%（15 RPM → 13、
-  // 250k TPM → 225k），留餘量給網路抖動與重試。0 = 該維度不限制，enabled: false = 完全不節流。
-  apiRateLimit: {
-    enabled: true,
-    rpm: 13,
-    tpm: 225000,
-  },
+  // Google AI Studio 帳號層級（'free' | 'tier1' | 'tier2' | 'tier3'），設定頁 API Key 旁的選單。
+  // 決定兩件事：事前節流（rateLimitForTier，getSettings 算出 settings.apiRateLimit）與免費層
+  // 費用記 $0（background geminiPricingFor）。舊版存過的 'tier' 是另一個已下架功能的 key，故用 apiTier。
+  apiTier: 'free',
   // 額度用完自動換模型（lib/model-fallback.js）：from 的每日配額用盡就改走 to，
   // 到太平洋時間午夜（官方 RPD 重置時間）自動切回。
   modelFallback: {
@@ -808,7 +837,7 @@ export const DEFAULT_SETTINGS = {
   // label 顯示於 options 頁（未來 toast 也可用）。
   // 行為：閒置按 → 啟動對應 preset；翻譯中按 → abort；已翻譯按任意 → restorePage。
   translatePresets: [
-    { slot: 1, engine: 'gemini', model: 'gemini-3.8-flash', label: 'Flash' },
+    { slot: 1, engine: 'gemini', model: SECOND_GEMINI_MODEL, label: '4 Hydrogen' },
     { slot: 2, engine: 'gemini', model: PRIMARY_GEMINI_MODEL, label: 'Flash Lite' },
     { slot: 3, engine: 'google', model: null, label: 'Google MT' },
   ],
@@ -958,6 +987,7 @@ const LEGACY_SYNC_KEYS = [
   'rpmOverride',           // 同上
   'tpmOverride',           // 同上
   'rpdOverride',           // 同上
+  'apiRateLimit',          // 個人 fork：固定 RPM / TPM 改由 apiTier 推導，不再存 storage
 ];
 
 let _legacyCleanupDone = false;
@@ -1160,7 +1190,6 @@ export async function applyFreeTierProfileIfNeeded(syncSaved) {
       maxConcurrentBatches: D.maxConcurrentBatches,
       maxUnitsPerBatch: D.maxUnitsPerBatch,
       maxCharsPerBatch: D.maxCharsPerBatch,
-      apiRateLimit: { ...D.apiRateLimit },
       modelFallback: { ...D.modelFallback },
     };
     if (Array.isArray(syncSaved.translatePresets) && syncSaved.translatePresets.length > 0) {
@@ -1173,6 +1202,50 @@ export async function applyFreeTierProfileIfNeeded(syncSaved) {
   }
   if (!local[FREE_TIER_PROFILE_FLAG]) await browser.storage.local.set({ [FREE_TIER_PROFILE_FLAG]: true });
   _freeTierProfileChecked = true;
+}
+
+// 一次性（2026-12）：網頁翻譯「預設 2」改成 gemini-4-hydrogen。只跑一次，之後使用者在設定頁
+// 改的值不會被蓋回來；全新安裝直接吃 DEFAULT_SETTINGS。
+const MODEL_LINEUP_V2_FLAG = 'modelLineupV2Applied';
+let _modelLineupV2Checked = false;
+export async function applyModelLineupV2IfNeeded(syncSaved) {
+  if (_modelLineupV2Checked || !syncSaved) return;
+  const local = await browser.storage.local.get(MODEL_LINEUP_V2_FLAG);
+  if (!local[MODEL_LINEUP_V2_FLAG]) {
+    if (Array.isArray(syncSaved.translatePresets) && syncSaved.translatePresets.length > 0) {
+      const presets = syncSaved.translatePresets.map((p) => (p?.slot === 1
+        ? { ...p, engine: 'gemini', model: SECOND_GEMINI_MODEL, label: '4 Hydrogen' }
+        : p));
+      await browser.storage.sync.set({ translatePresets: presets });
+      syncSaved.translatePresets = presets;
+    }
+    await browser.storage.local.set({ [MODEL_LINEUP_V2_FLAG]: true });
+  }
+  _modelLineupV2Checked = true;
+}
+
+// 棄用模型遷移（每次讀設定都檢查，沒有殘留就是 no-op）：選單已沒有這些模型，存著的話設定頁
+// 選不到、計價也查不到。字幕 / 主模型 / 預設改成主模型，術語表改回它的預設 3.1 Flash-Lite，
+// 計價覆蓋直接刪掉。
+export async function migrateRetiredGeminiModels(syncSaved) {
+  if (!syncSaved) return;
+  const retired = (m) => RETIRED_GEMINI_MODELS.includes(m);
+  const patch = {};
+  if (retired(syncSaved.geminiConfig?.model)) patch.geminiConfig = { ...syncSaved.geminiConfig, model: PRIMARY_GEMINI_MODEL };
+  if (retired(syncSaved.ytSubtitle?.model)) patch.ytSubtitle = { ...syncSaved.ytSubtitle, model: PRIMARY_GEMINI_MODEL, pricing: null };
+  if (retired(syncSaved.glossary?.model)) patch.glossary = { ...syncSaved.glossary, model: FALLBACK_GEMINI_MODEL };
+  if (Array.isArray(syncSaved.translatePresets) && syncSaved.translatePresets.some((p) => p?.engine === 'gemini' && retired(p.model))) {
+    patch.translatePresets = syncSaved.translatePresets.map((p) => (p?.engine === 'gemini' && retired(p.model)
+      ? { ...p, model: PRIMARY_GEMINI_MODEL }
+      : p));
+  }
+  const overrides = syncSaved.modelPricingOverrides;
+  if (overrides && RETIRED_GEMINI_MODELS.some((m) => Object.prototype.hasOwnProperty.call(overrides, m))) {
+    patch.modelPricingOverrides = Object.fromEntries(Object.entries(overrides).filter(([m]) => !retired(m)));
+  }
+  if (Object.keys(patch).length === 0) return;
+  await browser.storage.sync.set(patch);
+  Object.assign(syncSaved, patch);
 }
 
 // v1.8.14: settings 熱路徑 cache。
@@ -1220,6 +1293,9 @@ export async function getSettings() {
   await migrateGemini36FlashModelIfNeeded(saved);
   await migrateGemini37FlashModelIfNeeded(saved);
   await applyFreeTierProfileIfNeeded(saved);
+  // 先把預設 2 換成 Hydrogen，再把其他殘留的棄用模型遷走（順序反過來預設 2 會先被換成主模型）
+  await applyModelLineupV2IfNeeded(saved);
+  await migrateRetiredGeminiModels(saved);
   // 大項設定（固定術語表 / 禁用詞）存 local：sync 殘留先搬過去，再以 local 為準（批次 6）
   await migrateLargeKeysToLocalIfNeeded(saved);
   // local 一次讀完：apiKey（v0.62 起的正規位置）+ customProvider apiKey + 大項設定
@@ -1249,7 +1325,9 @@ export async function getSettings() {
     ytSubtitle: { ...DEFAULT_SETTINGS.ytSubtitle, ...(saved.ytSubtitle || {}) },
     // v1.8.3: partialMode 深層 merge，確保 maxUnits 預設值有 fallback
     partialMode: { ...DEFAULT_SETTINGS.partialMode, ...(saved.partialMode || {}) },
-    apiRateLimit: { ...DEFAULT_SETTINGS.apiRateLimit, ...(saved.apiRateLimit || {}) },
+    apiTier: API_TIERS.includes(saved.apiTier) ? saved.apiTier : DEFAULT_SETTINGS.apiTier,
+    // 依層級推導（不存 storage；舊版存過的 apiRateLimit 由 cleanupLegacySyncKeys 清掉）
+    apiRateLimit: rateLimitForTier(API_TIERS.includes(saved.apiTier) ? saved.apiTier : DEFAULT_SETTINGS.apiTier),
     modelFallback: { ...DEFAULT_SETTINGS.modelFallback, ...(saved.modelFallback || {}) },
     // v1.4.12: translatePresets——使用者自訂三組就完全以自訂為準（不做 per-slot merge），
     // 否則套用預設三組。陣列非空時視為使用者已自訂。
