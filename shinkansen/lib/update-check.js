@@ -26,6 +26,8 @@ import { IS_MAS_BUILD } from './distribution.js';
 const GITHUB_RELEASES_URL =
   'https://api.github.com/repos/jimmysu0309/shinkansen/releases/latest';
 const STORAGE_KEY = 'updateAvailable';
+// 個人 fork 不檢查原作者的 GitHub Releases（見 checkForUpdate）
+const UPDATE_CHECK_DISABLED = true;
 // 上次真的打過 GitHub API 的時間（storage.local，跨 SW 冷啟）。與 updateAvailable 分開存：
 // up-to-date 時 updateAvailable 會被 remove，節流時間戳不能跟著消失。
 const LAST_CHECK_KEY = 'updateCheckLastAt';
@@ -115,6 +117,12 @@ export async function checkForUpdate() {
   // 會覆蓋 MAS 安裝。詳見 lib/distribution.js 註解。
   if (IS_MAS_BUILD) {
     return { checked: false, hasUpdate: false, error: 'MAS build — skipped' };
+  }
+  // 個人 fork（免費層調整版）：原作者的新版不含這些修改，提示下載會蓋掉它們，所以整套關閉。
+  // 順手清掉舊版留下的偵測結果，popup / 設定頁 / 網頁 toast 三處都只讀這筆，清掉就不會再顯示。
+  if (UPDATE_CHECK_DISABLED) {
+    await browser.storage.local.remove([STORAGE_KEY, LAST_CHECK_KEY]);
+    return { checked: false, hasUpdate: false, error: 'personal fork — skipped' };
   }
   if (!isManualInstall()) {
     return { checked: false, hasUpdate: false, error: 'CWS install — skipped' };

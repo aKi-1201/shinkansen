@@ -59,6 +59,9 @@ debugLog('info', 'system', 'service worker started', { version: browser.runtime.
 // v1.8.14: 一次性清掉 storage.sync 的 legacy keys（避免長期累積踩到 quota)
 cleanupLegacySyncKeys();
 
+// content script 直接讀 storage.sync（不經 getSettings），一次性設定遷移要在 SW 起來時就跑完
+getSettingsCached().catch((err) => debugLog('warn', 'system', 'startup settings migration failed', { error: err?.message }));
+
 // v1.2.11: SUBTITLE_SYSTEM_PROMPT 已移至 lib/storage.js（DEFAULT_SUBTITLE_SYSTEM_PROMPT）
 // TRANSLATE_SUBTITLE_BATCH handler 從 ytSubtitle 設定讀取，不再使用硬碼常數。
 
@@ -2421,6 +2424,7 @@ async function generateInstapaperSummary(text, sender) {
       apiKey,
       model: INSTAPAPER_SUMMARY_MODEL,
       serviceTier: settings.geminiConfig?.serviceTier,
+      apiRateLimit: settings.apiRateLimit,
     });
 
     // 記用量(對齊 handleExtractGlossary 的記帳:source 分流、cache 折扣換算 billed)

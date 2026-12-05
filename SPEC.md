@@ -84,7 +84,7 @@ API key 一律走 `x-goog-api-key` request header，不放 URL query string（�
 
 ### 3.2 開放使用者微調的參數
 
-- `model`：模型名稱（預設 `gemini-3.1-flash-lite`，與主要預設 slot 2 一致；可改為其他 Gemini 模型或自行輸入模型 ID）
+- `model`：模型名稱（預設 `gemini-3.5-flash-lite`，與主要預設 slot 2 一致；可改為其他 Gemini 模型或自行輸入模型 ID）
 - `serviceTier`：推論層級（DEFAULT / FLEX / STANDARD / PRIORITY），設定頁存大寫短形式，API 送出時轉小寫，DEFAULT 時不送此欄位
 - `temperature`：創造性，範圍 0–2，預設 1.0（Gemini 3 官方建議值）
 - `topP` / `topK`：保留欄位（預設 0.95 / 40），僅對仍接受取樣參數的舊模型送出；設定頁已無輸入欄，使用者不可編輯
@@ -114,11 +114,13 @@ API key 一律走 `x-goog-api-key` request header，不放 URL query string（�
 
 ### 3.5 429 與重試處理
 
-client 端不做預防性節流，配額由 API 端 429 回應把關：
+預設值以 Google AI Studio 免費層（`gemini-3.5-flash-lite`：15 RPM / 250k TPM / 500 RPD）為準：
 
-- **429 處理**：尊重 `Retry-After` header（等待上限 30 秒），否則指數退避（上限 8 秒）
+- **事前節流**（`lib/rate-limiter.js`，`apiRateLimit`，預設 13 RPM / 225k TPM）：依模型分開的 60 秒滑動視窗，涵蓋所有 Gemini 請求（翻譯、字幕、文件、術語表、摘要），額度不足時排隊，最多等 80 秒
+- **429 處理**：`Retry-After` header 或 body 的 `RetryInfo.retryDelay`（等待上限 30 秒），都沒有則指數退避（上限 8 秒）
 - 重試上限 `maxRetries`（預設 3，options「效能調校」可調）
-- 併發由 `maxConcurrentBatches` 自然限制 burst
+- 併發由 `maxConcurrentBatches` 限制（預設 3）
+- **額度用完自動換模型**（`lib/model-fallback.js`，`modelFallback`）：`gemini-3.5-flash-lite` 每日配額用盡時改走 `gemini-3.1-flash-lite`，冷卻到太平洋時間午夜（官方 RPD 重置時間）自動切回；每分鐘配額重試後仍失敗時短暫切換（最多 60 秒）。配額維度由 429 body 的 `error.details[].violations[].quotaId` 判定，備援模型也用完才回報錯誤
 
 ### 3.6 術語表一致化
 
@@ -408,7 +410,7 @@ shinkansen/
   "targetLanguage": "（依 navigator.language 推導，§3.9）",
   "uiLanguage": "auto",
   "geminiConfig": {
-    "model": "gemini-3.1-flash-lite",
+    "model": "gemini-3.5-flash-lite",
     "serviceTier": "DEFAULT",
     "temperature": 1.0,
     "topP": 0.95,
@@ -416,7 +418,7 @@ shinkansen/
     "maxOutputTokens": 8192,
     "systemInstruction": "（見 §3.3 DEFAULT_SYSTEM_PROMPT）"
   },
-  "pricing": { "inputPerMTok": 0.25, "outputPerMTok": 1.50, "cachedDiscount": 0.90 },
+  "pricing": { "inputPerMTok": 0.30, "outputPerMTok": 2.50, "cachedDiscount": 0 },
   "glossary": {
     "enabled": false,
     "prompt": "（見 DEFAULT_GLOSSARY_PROMPT）",
@@ -443,12 +445,12 @@ shinkansen/
     "autoTranslate": true,
     "temperature": 1,
     "systemPrompt": "（見 DEFAULT_SUBTITLE_SYSTEM_PROMPT）",
-    "windowSizeS": 30,
-    "lookaheadS": 10,
+    "windowSizeS": 60,
+    "lookaheadS": 20,
     "debugToast": false,
     "onTheFly": false,
     "engine": "gemini",
-    "model": "",
+    "model": "gemini-3.5-flash-lite",
     "pricing": null,
     "applyFixedGlossary": false,
     "applyForbiddenTerms": false,
@@ -457,10 +459,12 @@ shinkansen/
     "captionScale": 100
   },
   "maxRetries": 3,
-  "maxConcurrentBatches": 30,
+  "maxConcurrentBatches": 3,
   "maxUnitsPerBatch": 40,
   "maxCharsPerBatch": 7000,
   "maxTranslateUnits": 1000,
+  "apiRateLimit": { "enabled": true, "rpm": 13, "tpm": 225000 },
+  "modelFallback": { "enabled": true, "from": "gemini-3.5-flash-lite", "to": "gemini-3.1-flash-lite" },
   "partialMode": { "enabled": false, "maxUnits": 25 },
   "toastOpacity": 0.7,
   "toastAutoHide": true,
@@ -472,7 +476,7 @@ shinkansen/
   "dualAccentColor": "auto",
   "translatePresets": [
     { "slot": 1, "engine": "gemini", "model": "gemini-3.8-flash", "label": "Flash" },
-    { "slot": 2, "engine": "gemini", "model": "gemini-3.1-flash-lite", "label": "Flash Lite" },
+    { "slot": 2, "engine": "gemini", "model": "gemini-3.5-flash-lite", "label": "Flash Lite" },
     { "slot": 3, "engine": "google", "model": null, "label": "Google MT" }
   ],
   "customShortcuts": { "2": null, "1": null, "3": null },

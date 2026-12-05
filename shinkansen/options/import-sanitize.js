@@ -33,6 +33,8 @@ export function sanitizeImport(raw, _t, SC = globalThis.__SKShortcuts) {
     maxUnitsPerBatch:    { type: 'number', min: 1, max: 100, int: true },
     maxCharsPerBatch:    { type: 'number', min: 500, max: 20000, int: true },
     maxTranslateUnits:   { type: 'number', min: 0, max: 10000, int: true },
+    apiRateLimit:        { type: 'object' }, // { enabled, rpm, tpm }（值由 rate-limiter.configure 把關）
+    modelFallback:       { type: 'object' }, // { enabled, from, to }
     toastAutoHide:       { type: 'boolean' },
     popupButtonSlot:     { type: 'number', min: 1, max: 3, int: true }, // v1.6.6
     autoTranslateSlot:   { type: 'number', min: 1, max: 3, int: true }, // v1.6.13

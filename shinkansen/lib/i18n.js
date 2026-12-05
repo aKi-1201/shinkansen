@@ -648,6 +648,7 @@
     'options.yt.gemini.modelLabel': '模型',
     'options.yt.gemini.modelSame': '（與網頁翻譯主要預設相同）',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite($0.25 / $1.50)— 便宜，字幕品質足夠',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite($0.30 / $2.50)— 預設，額度用完自動切 3.1',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview($0.50 / $3.00)— 推薦',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash($0.75 / $3.75)',
     'options.yt.gemini.modelHint': '選擇模型後，下方計價會自動帶入參考價；你也可以手動修改',
@@ -668,9 +669,9 @@
     'options.yt.advanced.batch.summary': '進階：字幕分批翻譯參數',
     'options.yt.advanced.batch.intro': '字幕依時間分批翻譯。每批翻譯涵蓋一段時間內的字幕，在快用完前提前翻好下一批。一般使用者不需要動，維持預設即可',
     'options.yt.advanced.batch.windowLabel': '每批涵蓋秒數',
-    'options.yt.advanced.batch.windowHint': '每次送去翻譯的字幕涵蓋幾秒（預設 30 秒）。數字越大每次翻越多，但第一次等待時間也越長',
+    'options.yt.advanced.batch.windowHint': '每次送去翻譯的字幕涵蓋幾秒（預設 60 秒）。數字越大每次翻越多，但第一次等待時間也越長',
     'options.yt.advanced.batch.lookaheadLabel': '提前觸發秒數',
-    'options.yt.advanced.batch.lookaheadHint': '在目前批次快用完前幾秒，提前翻好下一批（預設 10 秒）。建議不低於 5 秒',
+    'options.yt.advanced.batch.lookaheadHint': '在目前批次快用完前幾秒，提前翻好下一批（預設 20 秒）。建議不低於 5 秒',
 
     // ── options 動態錯誤訊息 ─────────────────────────────
     'options.import.warningSkipType': '{key}：型別錯誤，已略過',
@@ -1709,6 +1710,7 @@
     'options.yt.gemini.modelLabel': '模型',
     'options.yt.gemini.modelSame': '（与网页翻译主要预设相同）',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite（$0.25 / $1.50）— 便宜，字幕质量足够',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite（$0.30 / $2.50）— 默认，额度用完自动切换 3.1',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview（$0.50 / $3.00）— 推荐',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash（$0.75 / $3.75）',
     'options.yt.gemini.modelHint': '选择模型后，下方计价会自动带入参考价；你也可以手动修改',
@@ -1729,9 +1731,9 @@
     'options.yt.advanced.batch.summary': '高级：字幕分批翻译参数',
     'options.yt.advanced.batch.intro': '字幕依时间分批翻译。每批翻译涵盖一段时间内的字幕，在快用完前提前翻好下一批。一般用户不需要动，维持默认即可',
     'options.yt.advanced.batch.windowLabel': '每批涵盖秒数',
-    'options.yt.advanced.batch.windowHint': '每次发送去翻译的字幕涵盖几秒（默认 30 秒）。数字越大每次翻越多，但第一次等待时间也越长',
+    'options.yt.advanced.batch.windowHint': '每次发送去翻译的字幕涵盖几秒（默认 60 秒）。数字越大每次翻越多，但第一次等待时间也越长',
     'options.yt.advanced.batch.lookaheadLabel': '提前触发秒数',
-    'options.yt.advanced.batch.lookaheadHint': '在目前批次快用完前几秒，提前翻好下一批（默认 10 秒）。建议不低于 5 秒',
+    'options.yt.advanced.batch.lookaheadHint': '在目前批次快用完前几秒，提前翻好下一批（默认 20 秒）。建议不低于 5 秒',
 
     // ── options 动态错误消息 ─────────────────────────────
     'options.import.warningSkipType': '{key}：类型错误，已略过',
@@ -2768,6 +2770,7 @@
     'options.yt.gemini.modelLabel': 'Model',
     'options.yt.gemini.modelSame': '(Same as web translation primary preset)',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite ($0.25 / $1.50) — cheap, subtitle quality sufficient',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite ($0.30 / $2.50) — default, switches to 3.1 when quota runs out',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview ($0.50 / $3.00) — recommended',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash ($0.75 / $3.75)',
     'options.yt.gemini.modelHint': 'After selecting a model, the pricing below auto-fills the reference price; you can also modify manually',
@@ -2788,9 +2791,9 @@
     'options.yt.advanced.batch.summary': 'Advanced: Subtitle batch translation parameters',
     'options.yt.advanced.batch.intro': 'Subtitles are translated in time-based batches. Each batch covers a time window of subtitles; the next batch is translated proactively before the current one runs out. General users do not need to change; defaults are fine',
     'options.yt.advanced.batch.windowLabel': 'Seconds covered per batch',
-    'options.yt.advanced.batch.windowHint': 'How many seconds of subtitles each translation batch covers (default 30 sec). Larger = more per batch but longer initial wait time',
+    'options.yt.advanced.batch.windowHint': 'How many seconds of subtitles each translation batch covers (default 60 sec). Larger = more per batch but longer initial wait time',
     'options.yt.advanced.batch.lookaheadLabel': 'Lookahead trigger seconds',
-    'options.yt.advanced.batch.lookaheadHint': 'How many seconds before the current batch runs out, the next batch is pre-translated (default 10 sec). Recommended at least 5 seconds',
+    'options.yt.advanced.batch.lookaheadHint': 'How many seconds before the current batch runs out, the next batch is pre-translated (default 20 sec). Recommended at least 5 seconds',
 
     // ── options dynamic error messages ────────────────────
     'options.import.warningSkipType': '{key}: type error, skipped',
@@ -3827,6 +3830,7 @@
     'options.yt.gemini.modelLabel': 'モデル',
     'options.yt.gemini.modelSame': '（ウェブページ翻訳のメインプリセットと同じ）',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite（$0.25 / $1.50）— 安価、字幕品質に十分',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite（$0.30 / $2.50）— デフォルト、枠を使い切ると 3.1 に自動切替',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview（$0.50 / $3.00）— 推奨',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash（$0.75 / $3.75）',
     'options.yt.gemini.modelHint': 'モデルを選択すると、下の料金に参考価格が自動入力されます。手動修正も可能',
@@ -3847,9 +3851,9 @@
     'options.yt.advanced.batch.summary': '詳細：字幕バッチ翻訳パラメータ',
     'options.yt.advanced.batch.intro': '字幕は時間ベースでバッチ翻訳されます。各バッチは一定時間範囲の字幕をカバーし、使い切る前に次のバッチを翻訳します。一般ユーザーは調整不要、デフォルトのままで問題ありません',
     'options.yt.advanced.batch.windowLabel': '1 バッチのカバー秒数',
-    'options.yt.advanced.batch.windowHint': '1 回の翻訳でカバーする字幕の秒数（デフォルト 30 秒）。数値が大きいほど 1 回で多く翻訳しますが、初回待機時間も長くなります',
+    'options.yt.advanced.batch.windowHint': '1 回の翻訳でカバーする字幕の秒数（デフォルト 60 秒）。数値が大きいほど 1 回で多く翻訳しますが、初回待機時間も長くなります',
     'options.yt.advanced.batch.lookaheadLabel': '事前トリガ秒数',
-    'options.yt.advanced.batch.lookaheadHint': '現在のバッチを使い切る前の数秒で次のバッチを先に翻訳します（デフォルト 10 秒）。5 秒以上を推奨',
+    'options.yt.advanced.batch.lookaheadHint': '現在のバッチを使い切る前の数秒で次のバッチを先に翻訳します（デフォルト 20 秒）。5 秒以上を推奨',
 
     // ── options 動的エラーメッセージ ─────────────────────────────
     'options.import.warningSkipType': '{key}：型エラー、スキップしました',
@@ -4886,6 +4890,7 @@
     'options.yt.gemini.modelLabel': '모델',
     'options.yt.gemini.modelSame': '(웹 페이지 번역 메인 프리셋과 동일)',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite ($0.25 / $1.50) — 저렴, 자막 품질 충분',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite ($0.30 / $2.50) — 기본값, 할당량 소진 시 3.1로 자동 전환',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview ($0.50 / $3.00) — 권장',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash ($0.75 / $3.75)',
     'options.yt.gemini.modelHint': '모델 선택 후 아래 가격에 참고가가 자동 입력됩니다; 수동으로 수정도 가능합니다',
@@ -4906,9 +4911,9 @@
     'options.yt.advanced.batch.summary': '고급: 자막 배치 번역 매개변수',
     'options.yt.advanced.batch.intro': '자막은 시간 기반으로 배치 번역됩니다. 각 배치는 일정 시간 범위의 자막을 다루며, 거의 다 사용되기 전에 미리 다음 배치를 번역합니다. 일반 사용자는 조정 불필요, 기본값 유지로 충분합니다',
     'options.yt.advanced.batch.windowLabel': '배치당 커버 초',
-    'options.yt.advanced.batch.windowHint': '한 번에 번역하는 자막의 커버 초 (기본 30초). 숫자가 클수록 한 번에 많이 번역하지만 첫 번째 대기 시간도 길어집니다',
+    'options.yt.advanced.batch.windowHint': '한 번에 번역하는 자막의 커버 초 (기본 60초). 숫자가 클수록 한 번에 많이 번역하지만 첫 번째 대기 시간도 길어집니다',
     'options.yt.advanced.batch.lookaheadLabel': '미리 트리거 초',
-    'options.yt.advanced.batch.lookaheadHint': '현재 배치가 거의 끝나기 몇 초 전에 다음 배치를 미리 번역합니다 (기본 10초). 5초 이상 권장',
+    'options.yt.advanced.batch.lookaheadHint': '현재 배치가 거의 끝나기 몇 초 전에 다음 배치를 미리 번역합니다 (기본 20초). 5초 이상 권장',
 
     // ── options 동적 오류 메시지 ─────────────────────────────
     'options.import.warningSkipType': '{key}: 타입 오류, 건너뛰어짐',
@@ -5944,6 +5949,7 @@
     'options.yt.gemini.modelLabel': 'Modelo',
     'options.yt.gemini.modelSame': '(igual que el preajuste principal de la traducción web)',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite ($0.25 / $1.50) — barato, calidad suficiente para subtítulos',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite ($0.30 / $2.50) — predeterminado, cambia a 3.1 al agotar la cuota',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview ($0.50 / $3.00) — recomendado',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash ($0.75 / $3.75)',
     'options.yt.gemini.modelHint': 'Al elegir un modelo, el campo de precios de abajo se rellena con el precio de referencia; también se puede modificar a mano',
@@ -5964,9 +5970,9 @@
     'options.yt.advanced.batch.summary': 'Avanzado: parámetros de traducción por lotes de subtítulos',
     'options.yt.advanced.batch.intro': 'Los subtítulos se traducen por lotes según el tiempo. Cada lote cubre un rango de tiempo y se traduce el siguiente antes de que se agote el actual. Los usuarios habituales no necesitan tocarlo, mantén los valores por defecto',
     'options.yt.advanced.batch.windowLabel': 'Segundos cubiertos por lote',
-    'options.yt.advanced.batch.windowHint': 'Cuántos segundos de subtítulos cubre cada envío a traducción (por defecto 30 s). Cuanto mayor, más se traduce de una vez, pero también es mayor la espera inicial',
+    'options.yt.advanced.batch.windowHint': 'Cuántos segundos de subtítulos cubre cada envío a traducción (por defecto 60 s). Cuanto mayor, más se traduce de una vez, pero también es mayor la espera inicial',
     'options.yt.advanced.batch.lookaheadLabel': 'Anticipación (segundos)',
-    'options.yt.advanced.batch.lookaheadHint': 'Cuántos segundos antes de que termine el lote actual se empieza a traducir el siguiente (por defecto 10 s). Se recomienda no bajar de 5 s',
+    'options.yt.advanced.batch.lookaheadHint': 'Cuántos segundos antes de que termine el lote actual se empieza a traducir el siguiente (por defecto 20 s). Se recomienda no bajar de 5 s',
 
     // ── options mensajes de error dinámicos ─────────────────────────────
     'options.import.warningSkipType': '{key}: error de tipo, omitido',
@@ -7002,6 +7008,7 @@
     'options.yt.gemini.modelLabel': 'Modèle',
     'options.yt.gemini.modelSame': '(identique au préréglage principal de la traduction web)',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite ($0.25 / $1.50) — économique, qualité de sous-titres suffisante',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite ($0.30 / $2.50) — par défaut, passe à 3.1 quand le quota est épuisé',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview ($0.50 / $3.00) — recommandé',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash ($0.75 / $3.75)',
     'options.yt.gemini.modelHint': 'Après sélection du modèle, le tarif ci-dessous est rempli automatiquement avec le prix de référence ; vous pouvez aussi le modifier à la main',
@@ -7022,9 +7029,9 @@
     'options.yt.advanced.batch.summary': 'Avancé : paramètres de traduction par lots de sous-titres',
     'options.yt.advanced.batch.intro': 'Les sous-titres sont traduits par lots selon le temps. Chaque lot couvre une plage de temps et le suivant est traduit avant épuisement de l\'actuel. Les utilisateurs ordinaires n\'ont pas besoin d\'y toucher, gardez les valeurs par défaut',
     'options.yt.advanced.batch.windowLabel': 'Secondes couvertes par lot',
-    'options.yt.advanced.batch.windowHint': 'Combien de secondes de sous-titres sont envoyées à la traduction à chaque fois (par défaut 30 s). Plus grand = plus traduit en une fois, mais aussi temps d\'attente initial plus long',
+    'options.yt.advanced.batch.windowHint': 'Combien de secondes de sous-titres sont envoyées à la traduction à chaque fois (par défaut 60 s). Plus grand = plus traduit en une fois, mais aussi temps d\'attente initial plus long',
     'options.yt.advanced.batch.lookaheadLabel': 'Anticipation (secondes)',
-    'options.yt.advanced.batch.lookaheadHint': 'Combien de secondes avant la fin du lot actuel le suivant est pré-traduit (par défaut 10 s). Pas en dessous de 5 s recommandé',
+    'options.yt.advanced.batch.lookaheadHint': 'Combien de secondes avant la fin du lot actuel le suivant est pré-traduit (par défaut 20 s). Pas en dessous de 5 s recommandé',
 
     // ── options messages d\'erreur dynamiques ─────────────────────────────
     'options.import.warningSkipType': '{key} : erreur de type, ignoré',
@@ -8060,6 +8067,7 @@
     'options.yt.gemini.modelLabel': 'Modell',
     'options.yt.gemini.modelSame': '(wie Hauptvoreinstellung der Webseiten-Übersetzung)',
     'options.yt.gemini.modelLite': 'gemini-3.1-flash-lite ($0.25 / $1.50) — günstig, Untertitel-Qualität ausreichend',
+    'options.yt.gemini.modelLite35': 'gemini-3.5-flash-lite ($0.30 / $2.50) — Standard, wechselt bei aufgebrauchtem Kontingent zu 3.1',
     'options.yt.gemini.modelFlash': 'gemini-3-flash-preview ($0.50 / $3.00) — empfohlen',
     'options.yt.gemini.modelPro': 'gemini-3.8-flash ($0.75 / $3.75)',
     'options.yt.gemini.modelHint': 'Nach Auswahl des Modells wird der Referenzpreis automatisch unten eingetragen; manuell anpassbar',
@@ -8080,9 +8088,9 @@
     'options.yt.advanced.batch.summary': 'Erweitert: Untertitel-Batch-Übersetzungsparameter',
     'options.yt.advanced.batch.intro': 'Untertitel werden zeitbasiert in Batches übersetzt. Jeder Batch deckt einen Zeitraum von Untertiteln ab; bevor er aufgebraucht ist, wird der nächste vorab übersetzt. Normale Nutzer müssen nichts ändern, Standardwerte beibehalten',
     'options.yt.advanced.batch.windowLabel': 'Abgedeckte Sekunden pro Batch',
-    'options.yt.advanced.batch.windowHint': 'Wie viele Sekunden Untertitel jeweils zur Übersetzung gesendet werden (Standard 30 Sek.). Größer = mehr pro Übersetzung, aber auch längere erste Wartezeit',
+    'options.yt.advanced.batch.windowHint': 'Wie viele Sekunden Untertitel jeweils zur Übersetzung gesendet werden (Standard 60 Sek.). Größer = mehr pro Übersetzung, aber auch längere erste Wartezeit',
     'options.yt.advanced.batch.lookaheadLabel': 'Sekunden für Vorab-Auslösung',
-    'options.yt.advanced.batch.lookaheadHint': 'Wie viele Sekunden vor Verbrauch des aktuellen Batches der nächste vorab übersetzt wird (Standard 10 Sek.). Nicht unter 5 Sek. empfohlen',
+    'options.yt.advanced.batch.lookaheadHint': 'Wie viele Sekunden vor Verbrauch des aktuellen Batches der nächste vorab übersetzt wird (Standard 20 Sek.). Nicht unter 5 Sek. empfohlen',
 
     // ── options dynamische Fehlermeldungen ─────────────────────────────
     'options.import.warningSkipType': '{key}: Typfehler, übersprungen',

@@ -9,8 +9,8 @@
 //   1. content-youtube-main.js（MAIN world）XHR monkey-patch 攔截 YouTube 播放器自己的
 //      /api/timedtext 請求，取得含 POT 的完整 response，以 shinkansen-yt-captions CustomEvent
 //      傳入 isolated world → rawSegments[{text,normText,startMs}]
-//   2. 按時間視窗翻譯（預設 30 秒一批），video.timeupdate 驅動觸發下一批
-//   3. 在剩餘時間 < lookaheadS（預設 10 秒）時提前翻譯下一批
+//   2. 按時間視窗翻譯（預設 60 秒一批），video.timeupdate 驅動觸發下一批
+//   3. 在剩餘時間 < lookaheadS（預設 20 秒）時提前翻譯下一批
 //   4. observer 提前啟動，支援 on-the-fly 備援（XHR 尚未到來時逐條即時翻譯）
 //   5. 字幕翻譯設定（prompt/temperature/windowSizeS/lookaheadS）從 ytSubtitle settings 讀取
 
@@ -19,12 +19,17 @@
 
   // ─── 預設設定（storage 讀不到時用這組） ────────────────────
   const DEFAULT_YT_CONFIG = {
-    windowSizeS: 30,
-    lookaheadS:  10,
+    windowSizeS: 60,             // 鏡像 DEFAULT_SETTINGS.ytSubtitle（免費層調參）
+    lookaheadS:  20,
     debugToast:  false,
     onTheFly:    false,          // v1.2.49: cache miss 時是否送 on-the-fly API 翻譯
     // preserveLineBreaks 已移除 toggle（v1.2.38），永遠 true（見 translateWindowFrom）
   };
+
+  // 字幕一批幾條（免費層調參：15 RPM / 500 RPD）。原值 12 / 4 以最低延遲為目標，一個視窗要打
+  // 3-6 個請求；放大後每批多等 1-2 秒，由 lookaheadS 吸收，請求數約減半。
+  const SUBTITLE_BATCH_SIZE = 24;
+  const SUBTITLE_BATCH_SIZE_URGENT = 8;
 
   // ─── Debug 狀態面板 ─────────────────────────────────────
   // 開啟 ytSubtitle.debugToast 後，頁面左上角顯示即時狀態面板。
@@ -2859,16 +2864,19 @@
   }
   SK._runAsrSubBatch = _runAsrSubBatch;
 
-  async function _runAsrWindow(windowSegs, windowStartMs, windowEndMs) {
+  async function _runAsrWindow(windowSegs, windowStartMs, windowEndMs, options) {
     const YT = SK.YT;
     if (!YT.active) return;
 
     // 1. gap-aware + lead-time aware split:把 windowSegs 切成 1-3 個子批。
     //    緊急時(video 已過 windowStart)子批 0 從當前播放位置開始 + skip 已過去 segments
+    //    singleRequest(混合模式):畫面已有 heuristic 字幕,LLM 版不必為了搶快拆批,整個視窗一次送
     const videoNowMs = YT.videoEl ? Math.floor(YT.videoEl.currentTime * 1000) : windowStartMs;
     // v1.9.19: 把 playbackRate 傳進去讓 sub0Max boundary 判斷走 wall time
     const playbackRate = YT.videoEl?.playbackRate || 1;
-    const subBatches = _splitAsrSubBatches(windowSegs, videoNowMs, windowStartMs, playbackRate);
+    const subBatches = options?.singleRequest
+      ? [windowSegs]
+      : _splitAsrSubBatches(windowSegs, videoNowMs, windowStartMs, playbackRate);
     YT.lastLeadMs = (windowStartMs - videoNowMs) / playbackRate;  // debug 面板用,記 wall-time
     YT.firstBatchSize = subBatches[0]?.length ?? 0;       // debug 面板用
     SK.sendLog('info', 'youtube', 'asr window start', {
@@ -2980,7 +2988,7 @@
     //          快速顯示前幾條,但接下來 batch 1 size=12 要 ~3-5s 才完,使用者中間視覺
     //          上像 freeze。縮到 4 讓「第 5-N 條」中文也快點冒,代價是 token 攤提變差
     //          (143 t/seg → 194 t/seg,+35%),但 isUrgent 場景 token 不是優先考量。
-    const BATCH = options?.isUrgent ? 4 : 12;
+    const BATCH = options?.isUrgent ? SUBTITLE_BATCH_SIZE_URGENT : SUBTITLE_BATCH_SIZE;
     // 批次 8 C6:ladder 抽單一資料源 _calcAdaptiveBatch0
     const { wallLeadMs, firstBatchSize } = _calcAdaptiveBatch0(windowStartMs);
     YT.firstBatchSize = firstBatchSize;
@@ -3302,7 +3310,7 @@
         if (asrMode === 'progressive') {
           // fire-and-forget:LLM 結果回來後寫入 captionMap 會覆蓋 heuristic 版本
           // (兩條路徑都用同一組 windowSegs.normText 當 key,LLM 路徑的 entry.s/e 區間 ⊆ heuristic 合句區間)
-          _runAsrWindow(windowSegs, windowStartMs, windowEndMs).catch(err => {
+          _runAsrWindow(windowSegs, windowStartMs, windowEndMs, { singleRequest: true }).catch(err => {
             SK.sendLog('error', 'youtube', 'asr llm overlay failed', {
               error: err.message,
               // v1.9.22:保留前 5 行 stack,便於下次再爆時定位
@@ -3335,7 +3343,7 @@
       //   (~26% 攤提),size=16 降到 117 t(再 18%)。12 是 elapsed 持平處的甜蜜點:
       //   token 攤提 ~26% 但 elapsed 不變,純贏;再往上 16 elapsed 跳 60%,留給 batch 0
       //   adaptive ramp(lead 充裕時)。
-      const BATCH = 12;
+      const BATCH = SUBTITLE_BATCH_SIZE;
       const preserve = true; // v1.2.38 起固定開啟，已移除設定頁 toggle
       const units = buildTranslationUnits(windowSegs, preserve);
       try {

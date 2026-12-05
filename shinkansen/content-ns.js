@@ -229,7 +229,7 @@ if (window.__shinkansen_loaded) {
   //   一致性由 test/jest-unit/default-presets-mirror.test.cjs 鎖住）。
   SK.DEFAULT_PRESETS = [
     { slot: 1, engine: 'gemini', model: 'gemini-3.8-flash', label: 'Flash' },
-    { slot: 2, engine: 'gemini', model: 'gemini-3.1-flash-lite', label: 'Flash Lite' },
+    { slot: 2, engine: 'gemini', model: 'gemini-3.5-flash-lite', label: 'Flash Lite' },
     { slot: 3, engine: 'google', model: null, label: 'Google MT' },
   ];
 
@@ -555,7 +555,7 @@ if (window.__shinkansen_loaded) {
   // 'zh-TW'——新增 target language 時這裡沒跟到，整頁 / Google / 懸停三條路徑全部翻成繁中
   //（CLAUDE.md §20 第 9 項；test/unit/target-languages-mirror.spec.js 鎖兩邊字面相等）
   SK.TARGET_LANGUAGES = ['zh-TW', 'zh-CN', 'en', 'ja', 'ko', 'es', 'fr', 'de'];
-  SK.DEFAULT_MAX_CONCURRENT = 10;
+  SK.DEFAULT_MAX_CONCURRENT = 3;  // 鏡像 DEFAULT_SETTINGS.maxConcurrentBatches（免費層調參）
   SK.DEFAULT_MAX_TOTAL_UNITS = 1000;
   // v1.7.2: batch 0 專用較小 limit;batch 1+ 仍用 DEFAULT_*_PER_BATCH 維持並行吞吐。
   // v1.8.0: streaming 路徑下 batch 0 size 不影響首字延遲（實測 10/20/30u 的 first_slot_close

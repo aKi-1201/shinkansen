@@ -69,8 +69,11 @@ export function attachUsage(err, base) {
  * - 重試次數超過 maxRetries → 丟原錯誤
  * - timeoutRetries（預設同 maxRetries）：逾時類單獨的重試上限。文件路徑設 1——放寬到
  *   120s 還逾時代表批太大，重複燒同尺寸請求只會 4 倍計費 0 產出，交呼叫端縮批處理
- * - classify429(bodyJson)：引擎專屬的 429 分類 hook，回 `{ dimension, fatal }`。
- *   dimension 進 log 與 http429 錯誤參數；fatal 非空時直接 throw 不重試（Gemini RPD 每日配額）
+ * - classify429(bodyJson)：引擎專屬的 429 分類 hook，回 `{ dimension, fatal, retryAfterMs }`。
+ *   dimension 進 log 與 http429 錯誤參數；fatal 非空時直接 throw 不重試（Gemini RPD 每日配額）；
+ *   retryAfterMs 是 body 裡的建議等待（Gemini 放在 RetryInfo，不走 Retry-After header）
+ * - beforeAttempt()：每輪 attempt 送出前 await，在 abort timer 之前（Gemini 的事前節流排隊用，
+ *   排隊時間不算進 timeoutMs；retry 也是真實請求，一樣要過閘）
  *
  * v1.10.46（批次 2-2）：abortTimer 涵蓋範圍從「只到 headers 抵達」延伸到「body 讀完」。
  * fetch resolve 只代表 headers 到，行動網路 / proxy 中途吊住時 resp.json() 可無限 pending
@@ -88,11 +91,13 @@ export async function fetchWithRetry(url, body, {
   timeoutRetries = null,
   logPrefix = 'llm',
   classify429 = null,
+  beforeAttempt = null,
 } = {}) {
   const timeoutRetryCap = (typeof timeoutRetries === 'number') ? timeoutRetries : maxRetries;
   let attempt = 0;
   // eslint-disable-next-line no-constant-condition
   while (true) {
+    if (beforeAttempt) await beforeAttempt();
     const controller = new AbortController();
     const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -170,16 +175,26 @@ export async function fetchWithRetry(url, body, {
 
       if (cls.fatal) throw cls.fatal;
 
+      const suggestedWaitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? retryAfterSec * 1000
+        : (cls.retryAfterMs > 0 ? cls.retryAfterMs : 0);
+
       if (attempt >= maxRetries) {
         // API 自帶 error.message（英文，ground truth）原樣傳遞不掛 code；
         // 沒帶才用 http429 code 讓 content 端組「HTTP 429（{dim}）」
+        // httpStatus / quotaDimension / retryAfterMs 給上層判斷要不要換模型
         const apiMsg = bodyJson?.error?.message;
-        if (apiMsg) throw new Error(apiMsg);
-        throw codedError('http429', { dim: dim || 'unknown' }, `HTTP 429(${dim || '未知維度'})`);
+        const quotaErr = apiMsg
+          ? new Error(apiMsg)
+          : codedError('http429', { dim: dim || 'unknown' }, `HTTP 429(${dim || '未知維度'})`);
+        quotaErr.httpStatus = 429;
+        quotaErr.quotaDimension = dim;
+        quotaErr.retryAfterMs = suggestedWaitMs;
+        throw quotaErr;
       }
 
-      const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-        ? Math.min(retryAfterSec * 1000 + 100, RETRY_AFTER_CAP_MS)
+      const waitMs = suggestedWaitMs > 0
+        ? Math.min(suggestedWaitMs + 100, RETRY_AFTER_CAP_MS)
         : Math.min(MAX_BACKOFF_MS, 500 * Math.pow(2, attempt));
       await sleep(waitMs);
       attempt += 1;

@@ -598,6 +598,11 @@ export function getEffectiveAsrSubtitleSystemPrompt(targetLang, sourceLang = 'en
   return base.replaceAll('{sourceLanguage}', label);
 }
 
+// Google AI Studio 免費層設定：預設模型固定 3.5 Flash-Lite（15 RPM / 250k TPM / 500 RPD），
+// 額度用完自動切到 3.1 Flash-Lite（配額 per model，兩個模型各有各的額度）。
+export const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+
 export const DEFAULT_SETTINGS = {
   apiKey: '',
   // P1 (v1.8.59):翻譯目標語言。預設依 navigator.language 推導(detectDefaultTargetLanguage)。
@@ -607,7 +612,7 @@ export const DEFAULT_SETTINGS = {
   // 使用者可選 zh-TW / zh-CN / en 強制鎖。預設 'auto' 不寫 storage(getSettings 走 default)。
   uiLanguage: 'auto',
   geminiConfig: {
-    model: 'gemini-3.1-flash-lite',        // 預設模型 = Gemini 3.1 Flash Lite（省成本，與主要預設 slot 2 一致）
+    model: PRIMARY_GEMINI_MODEL,           // 預設模型 = Gemini 3.5 Flash-Lite（與主要預設 slot 2 一致）
     serviceTier: 'DEFAULT',
     // v1.10.18:Gemini 3 官方強烈建議維持 temperature=1.0,設低於 1.0 可能引發
     // 無限思考迴圈 / 推理退化(舊世代「降溫求穩定」思維對 Gemini 3 失效)。
@@ -621,13 +626,13 @@ export const DEFAULT_SETTINGS = {
     maxOutputTokens: 8192,
     systemInstruction: DEFAULT_SYSTEM_PROMPT,
   },
-  // 計價設定（USD per 1M tokens)。預設值為 gemini-3.1-flash-lite 的官方報價，
+  // 計價設定（USD per 1M tokens)。預設值為 gemini-3.5-flash-lite 的官方報價，
   // 使用者換模型時請自行至設定頁調整。
-  // v1.9.2:cachedDiscount(0-1,cache 命中省下的比例)。Gemini 2.5+ 起 90% off → 0.90。
+  // v1.9.2:cachedDiscount(0-1,cache 命中省下的比例)。3.5 Flash-Lite 官方不提供 context caching → 0。
   pricing: {
-    inputPerMTok: 0.25,
-    outputPerMTok: 1.50,
-    cachedDiscount: 0.90,
+    inputPerMTok: 0.30,
+    outputPerMTok: 2.50,
+    cachedDiscount: 0,
   },
   // v0.69: 全文術語表一致化設定
   glossary: {
@@ -691,15 +696,17 @@ export const DEFAULT_SETTINGS = {
     autoTranslate: true,         // 偵測到 YouTube 影片時自動翻譯字幕
     temperature:   1,             // 字幕翻譯 temperature 預設值
     systemPrompt:  DEFAULT_SUBTITLE_SYSTEM_PROMPT,
-    windowSizeS:   30,           // 每批翻譯涵蓋的秒數（預設 30 秒）
-    lookaheadS:    10,           // 在字幕快用完前幾秒觸發下一批（預設 10 秒）
+    // 免費層調參：視窗放大一倍，AI 分句的呼叫次數減半；提前量 ≥ 15 秒才會走大批次
+    // （_calcAdaptiveBatch0），也讓節流排隊時字幕不會來不及。
+    windowSizeS:   60,           // 每批翻譯涵蓋的秒數
+    lookaheadS:    20,           // 在字幕快用完前幾秒觸發下一批
     debugToast:    false,        // v1.2.14: 顯示字幕翻譯即時狀態面板（debug 用）
     onTheFly:      false,        // v1.2.49: cache miss 時是否送 on-the-fly API 翻譯（預設關閉）
     // preserveLineBreaks 已於 v1.2.38 移除 toggle，改為永遠 true（content-youtube.js 硬編碼）
     // v1.4.0: 字幕翻譯引擎——'gemini'（預設）或 'google'（Google Translate 免費端點）
     engine: 'gemini',
-    // v1.2.39: 獨立模型設定——空字串表示與主模型相同
-    model: '',
+    // v1.2.39: 獨立模型設定——空字串表示與 geminiConfig.model 相同
+    model: PRIMARY_GEMINI_MODEL,
     // v1.2.39: 獨立計價——null 表示與主模型計價相同；設定後用於字幕費用計算
     pricing: null,
     // v1.5.8: 字幕路徑「是否套用固定術語表 / 中國用語黑名單」。預設 false 省 token——
@@ -732,9 +739,9 @@ export const DEFAULT_SETTINGS = {
   // 失敗重試次數(429 / 網路錯誤時 fetchWithRetry 的退避重試上限)
   maxRetries: 3,
   // 每個 tab 同時最多飛出幾個翻譯批次(content.js 側的並發上限)。
-  // v1.9.27: 10 → 30。付費層 Gemini 下 30 並行 safe;免費層使用者遇 429 可在
-  // options 降到 5-10。長頁(段落數 > 10)初翻 latency 明顯下降。
-  maxConcurrentBatches: 30,
+  // 免費層調參:15 RPM = 每 4 秒一個請求,單批 3-6 秒,並行 3 已能用滿配額;再高只是把請求
+  // 堆進 rate limiter 排隊,長頁尾端的批次可能等超過 content 端 90 秒逾時。
+  maxConcurrentBatches: 3,
   // v1.0.2: 每批段數上限與字元預算，使用者可在設定頁自行調整。
   // 段數上限：避免單批 placeholder slot 過多導致 LLM 對齊失準。
   // 字元預算：作為 token proxy（7000 chars ≈ 2000 英文 tokens；2026-09-14 起 3500 → 7000，見 lib/constants.js）。
@@ -743,6 +750,21 @@ export const DEFAULT_SETTINGS = {
   // v1.0.1: 單頁翻譯段落數上限。超大頁面（如維基百科長條目）超過此上限時截斷。
   // 設為 0 表示不限制。
   maxTranslateUnits: 1000,
+  // 事前節流（lib/rate-limiter.js）：送出前先過閘，超過就排隊，不等撞到 429 才退避。依模型
+  // 分開計算，涵蓋所有 Gemini 請求，自訂模型不受影響。值取免費層額度的約 87-90%（15 RPM → 13、
+  // 250k TPM → 225k），留餘量給網路抖動與重試。0 = 該維度不限制，enabled: false = 完全不節流。
+  apiRateLimit: {
+    enabled: true,
+    rpm: 13,
+    tpm: 225000,
+  },
+  // 額度用完自動換模型（lib/model-fallback.js）：from 的每日配額用盡就改走 to，
+  // 到太平洋時間午夜（官方 RPD 重置時間）自動切回。
+  modelFallback: {
+    enabled: true,
+    from: PRIMARY_GEMINI_MODEL,
+    to: FALLBACK_GEMINI_MODEL,
+  },
   // v1.8.3:「只翻文章開頭」節省模式。enabled=true 時只翻 batch 0（經 prioritizeUnits
   // 推前的文章開頭 N 段），跳過 batch 1+，大幅減少 token 用量。使用者想看完整翻譯時
   // 關閉此選項並重新翻譯，前面已翻好的段落會從本地快取自動命中（不重複收費）。
@@ -785,7 +807,7 @@ export const DEFAULT_SETTINGS = {
   // 行為：閒置按 → 啟動對應 preset；翻譯中按 → abort；已翻譯按任意 → restorePage。
   translatePresets: [
     { slot: 1, engine: 'gemini', model: 'gemini-3.8-flash', label: 'Flash' },
-    { slot: 2, engine: 'gemini', model: 'gemini-3.1-flash-lite', label: 'Flash Lite' },
+    { slot: 2, engine: 'gemini', model: PRIMARY_GEMINI_MODEL, label: 'Flash Lite' },
     { slot: 3, engine: 'google', model: null, label: 'Google MT' },
   ],
   // 自訂快速鍵：三組 preset 各自的使用者自訂鍵組合（null = 沿用 manifest 內建預設）。
@@ -1104,6 +1126,45 @@ async function _migrateGeminiModelId(syncSaved, OLD, NEW) {
   Object.assign(syncSaved, patch);
 }
 
+// 一次性套用免費層設定：DEFAULT_SETTINGS 蓋不到 storage 裡已存的舊值（舊版存過的
+// gemini-3-flash-preview、10 並行、30 秒視窗等），這裡把新值寫進去一次。旗標放 local，
+// 不會被設定匯入洗掉；套用過後使用者在設定頁改的值不會再被蓋回來。
+const FREE_TIER_PROFILE_FLAG = 'freeTierProfileV1Applied';
+let _freeTierProfileChecked = false;
+export async function applyFreeTierProfileIfNeeded(syncSaved) {
+  if (_freeTierProfileChecked || !syncSaved) return;
+  const local = await browser.storage.local.get(FREE_TIER_PROFILE_FLAG);
+  if (!local[FREE_TIER_PROFILE_FLAG] && Object.keys(syncSaved).length > 0) {
+    const D = DEFAULT_SETTINGS;
+    const patch = {
+      geminiConfig: { ...(syncSaved.geminiConfig || {}), model: D.geminiConfig.model },
+      pricing: { ...D.pricing },
+      ytSubtitle: {
+        ...D.ytSubtitle,
+        ...(syncSaved.ytSubtitle || {}),
+        model: D.ytSubtitle.model,
+        pricing: null,
+        windowSizeS: D.ytSubtitle.windowSizeS,
+        lookaheadS: D.ytSubtitle.lookaheadS,
+      },
+      maxConcurrentBatches: D.maxConcurrentBatches,
+      maxUnitsPerBatch: D.maxUnitsPerBatch,
+      maxCharsPerBatch: D.maxCharsPerBatch,
+      apiRateLimit: { ...D.apiRateLimit },
+      modelFallback: { ...D.modelFallback },
+    };
+    if (Array.isArray(syncSaved.translatePresets) && syncSaved.translatePresets.length > 0) {
+      patch.translatePresets = syncSaved.translatePresets.map((p) => (p?.slot === 2
+        ? { ...p, engine: 'gemini', model: PRIMARY_GEMINI_MODEL, label: p.label === 'Flash' ? 'Flash Lite' : p.label }
+        : p));
+    }
+    await browser.storage.sync.set(patch);
+    Object.assign(syncSaved, patch);
+  }
+  if (!local[FREE_TIER_PROFILE_FLAG]) await browser.storage.local.set({ [FREE_TIER_PROFILE_FLAG]: true });
+  _freeTierProfileChecked = true;
+}
+
 // v1.8.14: settings 熱路徑 cache。
 // 之前每筆 debugLog / LOG_USAGE 都呼叫 getSettings() → 每秒上百次 storage IPC。
 // 現在用 module-scope cache + storage.onChanged invalidate,SW 重啟後 module 重 init
@@ -1147,6 +1208,7 @@ export async function getSettings() {
   await migrateGemini35FlashModelIfNeeded(saved);
   await migrateGemini36FlashModelIfNeeded(saved);
   await migrateGemini37FlashModelIfNeeded(saved);
+  await applyFreeTierProfileIfNeeded(saved);
   // 大項設定（固定術語表 / 禁用詞）存 local：sync 殘留先搬過去，再以 local 為準（批次 6）
   await migrateLargeKeysToLocalIfNeeded(saved);
   // local 一次讀完：apiKey（v0.62 起的正規位置）+ customProvider apiKey + 大項設定
@@ -1176,6 +1238,8 @@ export async function getSettings() {
     ytSubtitle: { ...DEFAULT_SETTINGS.ytSubtitle, ...(saved.ytSubtitle || {}) },
     // v1.8.3: partialMode 深層 merge，確保 maxUnits 預設值有 fallback
     partialMode: { ...DEFAULT_SETTINGS.partialMode, ...(saved.partialMode || {}) },
+    apiRateLimit: { ...DEFAULT_SETTINGS.apiRateLimit, ...(saved.apiRateLimit || {}) },
+    modelFallback: { ...DEFAULT_SETTINGS.modelFallback, ...(saved.modelFallback || {}) },
     // v1.4.12: translatePresets——使用者自訂三組就完全以自訂為準（不做 per-slot merge），
     // 否則套用預設三組。陣列非空時視為使用者已自訂。
     translatePresets: (Array.isArray(saved.translatePresets) && saved.translatePresets.length > 0)

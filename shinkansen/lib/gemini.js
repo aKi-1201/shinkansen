@@ -14,6 +14,9 @@ import {
   FETCH_TIMEOUT_MS, fetchWithRetry, readJsonBody, alignAndFallback, runChunkedBatch,
   emptyContentError, parseLlmJson, emptyUsage,
 } from './llm-common.js';
+// 免費層配額：送出前依 RPM / TPM 排隊（rate-limiter）、額度用完自動換備援模型（model-fallback）
+import { geminiRateLimiter, estimateInputTokens } from './rate-limiter.js';
+import { resolveActiveModel, runWithModelFallback } from './model-fallback.js';
 
 // 「送到 Instapaper」摘要的輸入字元上限。摘要不需要全文,截斷把最壞 token 成本鎖死
 //(CLAUDE.md §4):flash-lite 下 ~12K 字元(~3-4K token)足夠抓主旨,每次摘要遠低於 $0.001。
@@ -144,19 +147,36 @@ export function buildTemperatureField(model, temperature) {
 /**
  * 從 Gemini 429 的 response body 找出爆掉的維度(RPM/TPM/RPD)。
  * 若找不到明確線索回傳 null。
+ *
+ * 真實回應的形狀是 details[QuotaFailure].violations[].{ quotaMetric, quotaId }（例：
+ * quotaId = GenerateRequestsPerDayPerProjectPerModel-FreeTier），只看 details[] 那層永遠
+ * 比對不到。同時違反多個維度時 RPD 優先：每日配額沒了，等幾秒重試也沒用。
  */
 function extractQuotaDimension(json) {
   const details = json?.error?.details;
   if (!Array.isArray(details)) return null;
-  for (const d of details) {
-    const metric = d?.quotaMetric || d?.metric || '';
-    const id = d?.quotaId || '';
+  const violations = details.flatMap((d) => (Array.isArray(d?.violations) ? d.violations : [d]));
+  let minuteDimension = null;
+  for (const v of violations) {
+    const metric = v?.quotaMetric || v?.metric || '';
+    const id = v?.quotaId || '';
     const haystack = `${metric} ${id}`.toLowerCase();
     if (haystack.includes('perday') || haystack.includes('_day')) return 'RPD';
-    if (haystack.includes('tokens') && haystack.includes('minute')) return 'TPM';
-    if (haystack.includes('requests') && haystack.includes('minute')) return 'RPM';
+    if (haystack.includes('token') && haystack.includes('minute')) minuteDimension = minuteDimension || 'TPM';
+    if (haystack.includes('requests') && haystack.includes('minute')) minuteDimension = minuteDimension || 'RPM';
   }
-  return null;
+  return minuteDimension;
+}
+
+/** 429 body 裡 RetryInfo 建議的等待毫秒數（"27s" / "27.9s"），沒有回 0。 */
+function extractRetryDelayMs(json) {
+  const details = json?.error?.details;
+  if (!Array.isArray(details)) return 0;
+  for (const d of details) {
+    const m = typeof d?.retryDelay === 'string' ? d.retryDelay.match(/^(\d+(?:\.\d+)?)s$/) : null;
+    if (m) return Math.ceil(Number(m[1]) * 1000);
+  }
+  return 0;
 }
 
 // 主翻譯 fetch 層級 timeout。15s = Flash 系列慢 case(~8s)留 2x margin,
@@ -174,6 +194,7 @@ function classifyGemini429(bodyJson) {
   const dimension = extractQuotaDimension(bodyJson);
   return {
     dimension,
+    retryAfterMs: extractRetryDelayMs(bodyJson),
     fatal: dimension === 'RPD'
       ? new DailyQuotaExceededError('今日 Gemini API 配額已用盡(RPD 達上限),請明天再試或升級付費層級。')
       : null,
@@ -202,7 +223,7 @@ export async function extractGlossary(compressedText, settings) {
 
   // v1.7.2: 術語表獨立模型優先(預設 Flash Lite,使用者可在 options 改);空字串
   // / 不存在 / 找不到 model 時 fallback 到主翻譯 model。
-  const model = (glossaryConfig?.model || '').trim() || geminiConfig.model;
+  const model = await resolveActiveModel((glossaryConfig?.model || '').trim() || geminiConfig.model, settings);
 
   const glossaryPrompt = glossaryConfig?.prompt || '';
   // v1.10.18:fallback 從 0.1 改 1.0(對齊 storage 預設;Gemini 3 設低溫易迴圈 / 退化)。
@@ -248,6 +269,10 @@ export async function extractGlossary(compressedText, settings) {
 
   await debugLog('info', 'glossary', 'glossary extraction request', { model, chars: compressedText.length, fetchTimeoutMs, maxOutputTokens: glossaryMaxOutput, settingsMaxOutput: maxOutputTokens });
 
+  // 排隊要在 abortTimer 之前，否則排隊時間會被算進 fetchTimeoutMs
+  geminiRateLimiter.configure(settings?.apiRateLimit);
+  const rateTicket = await geminiRateLimiter.acquire(model, estimateInputTokens(JSON.stringify(body).length));
+
   const t0 = Date.now();
 
   // v0.70: 直接 fetch + AbortController，不走 fetchWithRetry。
@@ -282,6 +307,7 @@ export async function extractGlossary(compressedText, settings) {
   const ms = Date.now() - t0;
   // v1.10.18:outputTokens 計入 thoughtsTokenCount（見 parseGeminiUsage)。
   const usage = parseGeminiUsage(json?.usageMetadata);
+  rateTicket.settle(usage.inputTokens);
 
   if (!resp.ok) {
     const errMsg = json?.error?.message || `HTTP ${resp.status}`;
@@ -359,7 +385,7 @@ export async function extractTermRenderings(items, settings) {
   if (!Array.isArray(items) || items.length === 0) {
     return { renderings: [], usage: zeroUsage };
   }
-  const model = (glossaryConfig?.model || '').trim() || geminiConfig.model;
+  const model = await resolveActiveModel((glossaryConfig?.model || '').trim() || geminiConfig.model, settings);
   const fetchTimeoutMs = glossaryConfig?.fetchTimeoutMs ?? 20_000;
 
   const parts = [];
@@ -391,6 +417,9 @@ export async function extractTermRenderings(items, settings) {
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   await debugLog('info', 'scan', 'term renderings request', { model, terms: items.length, chars: userText.length });
+  // 同 extractGlossary：排隊要在 abortTimer 之前
+  geminiRateLimiter.configure(settings?.apiRateLimit);
+  const rateTicket = await geminiRateLimiter.acquire(model, estimateInputTokens(JSON.stringify(body).length));
   const t0 = Date.now();
   const controller = new AbortController();
   const abortTimer = setTimeout(() => controller.abort(), fetchTimeoutMs);
@@ -417,6 +446,7 @@ export async function extractTermRenderings(items, settings) {
     clearTimeout(abortTimer);
   }
   const usage = parseGeminiUsage(json?.usageMetadata);
+  rateTicket.settle(usage.inputTokens);
   if (!resp.ok) {
     const errMsg = json?.error?.message || `HTTP ${resp.status}`;
     await debugLog('error', 'scan', 'term renderings failed (API)', { status: resp.status, error: errMsg });
@@ -454,9 +484,10 @@ export async function extractTermRenderings(items, settings) {
  * @param {string} args.model 摘要模型(預設由呼叫端帶 flash-lite)
  * @param {string} [args.serviceTier]
  * @param {number} [args.fetchTimeoutMs=15000]
+ * @param {object} [args.apiRateLimit] settings.apiRateLimit，摘要一樣佔 RPM / TPM 額度
  * @returns {Promise<{ summary: string, usage: { inputTokens:number, outputTokens:number, cachedTokens:number }, _diag?: string }>}
  */
-export async function summarizeArticle({ text, targetLangLabel, apiKey, model, serviceTier, fetchTimeoutMs = 15_000 }) {
+export async function summarizeArticle({ text, targetLangLabel, apiKey, model, serviceTier, fetchTimeoutMs = 15_000, apiRateLimit = null }) {
   const zeroUsage = emptyUsage();
   const clean = (text || '').trim();
   if (!clean || !apiKey || !model) {
@@ -497,6 +528,10 @@ export async function summarizeArticle({ text, targetLangLabel, apiKey, model, s
 
   await debugLog('info', 'summary', 'instapaper summary request', { model, chars: input.length, targetLang: lang });
 
+  // 同 extractGlossary：排隊要在 abortTimer 之前
+  geminiRateLimiter.configure(apiRateLimit);
+  const rateTicket = await geminiRateLimiter.acquire(model, estimateInputTokens(JSON.stringify(body).length));
+
   const t0 = Date.now();
   // best-effort:直接 fetch + AbortController,不重試(對齊 extractGlossary)。
   const controller = new AbortController();
@@ -526,6 +561,7 @@ export async function summarizeArticle({ text, targetLangLabel, apiKey, model, s
   }
 
   const usage = parseGeminiUsage(json?.usageMetadata);
+  rateTicket.settle(usage.inputTokens);
   if (!resp.ok) {
     const errMsg = json?.error?.message || `HTTP ${resp.status}`;
     await debugLog('error', 'summary', 'instapaper summary failed (API)', { status: resp.status, error: errMsg });
@@ -555,9 +591,11 @@ export async function summarizeArticle({ text, targetLangLabel, apiKey, model, s
  * 但前綴（system prompt 那一大段）被 Gemini 內部 cache 省下。
  */
 export async function translateBatch(texts, settings, glossary, fixedGlossary, forbiddenTerms) {
+  geminiRateLimiter.configure(settings?.apiRateLimit);
   // 分批外層（packChunks + 累加 usage + 中途 throw 掛已付費 usage）走 llm-common runChunkedBatch
   return runChunkedBatch(texts, settings,
-    (slice) => translateChunk(slice, settings, glossary, fixedGlossary, forbiddenTerms), packChunks);
+    (slice) => runWithModelFallback(settings, (s) => translateChunk(slice, s, glossary, fixedGlossary, forbiddenTerms)),
+    packChunks);
 }
 
 async function translateChunk(texts, settings, glossary, fixedGlossary, forbiddenTerms) {
@@ -640,6 +678,8 @@ async function translateChunk(texts, settings, glossary, fixedGlossary, forbidde
 
   const t0 = Date.now();
   const maxRetries = typeof settings?.maxRetries === 'number' ? settings.maxRetries : 3;
+  const estTokens = estimateInputTokens(JSON.stringify(body).length);
+  let rateTicket = null;
   // v2.0.53:文件翻譯路徑(TRANSLATE_DOC_BATCH)經 geminiOverrides 帶
   // fetchTimeoutMs=120s + timeoutRetries=1;undefined 時 fetchWithRetry 用預設
   //(15s / maxRetries),網頁翻譯行為不變
@@ -647,6 +687,7 @@ async function translateChunk(texts, settings, glossary, fixedGlossary, forbidde
     maxRetries,
     logPrefix: 'gemini',
     classify429: classifyGemini429,
+    beforeAttempt: async () => { rateTicket = await geminiRateLimiter.acquire(model, estTokens); },
     headers: { 'x-goog-api-key': apiKey },
     timeoutMs: (typeof geminiConfig.fetchTimeoutMs === 'number' && geminiConfig.fetchTimeoutMs > 0)
       ? geminiConfig.fetchTimeoutMs : undefined,
@@ -678,6 +719,7 @@ async function translateChunk(texts, settings, glossary, fixedGlossary, forbidde
   // input(+thinking)token 已計費，要掛 err.usage 讓 translateBatch 外層加總、background
   // 記帳（streaming 路徑早有掛，non-streaming 漏掉 → 兩路 drift,thinking 燒掉的 token 漏帳）。
   const chunkUsage = parseGeminiUsage(json?.usageMetadata);
+  rateTicket?.settle(chunkUsage.inputTokens);
 
   // 檢查 promptFeedback（整個 prompt 被擋的情況，candidates 會是空陣列）
   const blockReason = json?.promptFeedback?.blockReason;
@@ -763,6 +805,13 @@ async function translateChunk(texts, settings, glossary, fixedGlossary, forbidde
  * @param {AbortSignal} [signal] 跨 streaming + 並行 batch 1+ 的中斷
  */
 export async function translateBatchStream(texts, settings, glossary, fixedGlossary, forbiddenTerms, callbacks = {}, signal = undefined) {
+  geminiRateLimiter.configure(settings?.apiRateLimit);
+  // 換模型只發生在 HTTP 層的 429（body 還沒開始讀），callbacks 不會有重複 emit
+  return runWithModelFallback(settings, (s) =>
+    translateBatchStreamOnce(texts, s, glossary, fixedGlossary, forbiddenTerms, callbacks, signal));
+}
+
+async function translateBatchStreamOnce(texts, settings, glossary, fixedGlossary, forbiddenTerms, callbacks, signal) {
   if (!texts?.length) {
     return { translations: [], usage: emptyUsage(), hadMismatch: false, finishReason: 'STOP' };
   }
@@ -807,6 +856,9 @@ export async function translateBatchStream(texts, settings, glossary, fixedGloss
     fixedGlossaryCount: fixedGlossary?.length || 0,
   });
 
+  // 排隊要在 headers timeout 之前，否則排隊時間會被算進 15 秒逾時；排隊中被取消不佔額度
+  const rateTicket = await geminiRateLimiter.acquire(model, estimateInputTokens(JSON.stringify(body).length), { signal });
+
   const t0 = Date.now();
 
   // 跟 fetchWithRetry 一致的 15s headers timeout — 真正卡死(Gemini 不回 response headers)
@@ -846,7 +898,17 @@ export async function translateBatchStream(texts, settings, glossary, fixedGloss
     let errText = '';
     try { errText = await resp.text(); } catch (_) {}
     await debugLog('error', 'api', 'gemini stream HTTP error', { status: resp.status, error: errText.slice(0, 200) });
-    throw new Error(`Gemini API HTTP ${resp.status}${errText ? ': ' + errText.slice(0, 200) : ''}`);
+    const httpErr = new Error(`Gemini API HTTP ${resp.status}${errText ? ': ' + errText.slice(0, 200) : ''}`);
+    if (resp.status !== 429) throw httpErr;
+    // 串流路徑不走 fetchWithRetry，429 在這裡分類，runWithModelFallback 才知道要換模型
+    let errJson = null;
+    try { errJson = JSON.parse(errText); } catch (_) { /* 非 JSON：當未知維度 */ }
+    const { dimension, fatal, retryAfterMs } = classifyGemini429(Array.isArray(errJson) ? errJson[0] : errJson);
+    if (fatal) throw fatal;
+    httpErr.httpStatus = 429;
+    httpErr.quotaDimension = dimension;
+    httpErr.retryAfterMs = retryAfterMs;
+    throw httpErr;
   }
 
   const reader = resp.body.getReader();
@@ -936,6 +998,7 @@ export async function translateBatchStream(texts, settings, glossary, fixedGloss
     throw err;
   } finally {
     try { reader.releaseLock?.(); } catch (_) {}
+    rateTicket.settle(lastUsage.inputTokens);
   }
 
   const elapsed = Date.now() - t0;

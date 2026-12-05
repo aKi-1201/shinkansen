@@ -118,7 +118,7 @@ async function load() {
   // v1.6.19: 統一用 ?? 不用 || ——使用者輸入 0(batch size 等）是合法
   // 設定意圖，|| 會把 0 當 falsy 默默改回預設值，造成 UI 「我設了 0 卻看到 10%」。
   // v1.8.19: 安全邊際從 UI 移除，程式碼內部維持 storage default 0.1 即可
-  $('maxConcurrentBatches').value = s.maxConcurrentBatches ?? 10;
+  $('maxConcurrentBatches').value = s.maxConcurrentBatches ?? DEFAULTS.maxConcurrentBatches;
   // 批次預設直接讀 DEFAULTS（lib/constants.js 單一來源），不再各寫一份數字（2026-10-07 review P2-6：
   // v2.5.0 改 40 / 7000 時這裡的 20 漏改）
   $('maxUnitsPerBatch').value = s.maxUnitsPerBatch ?? DEFAULTS.maxUnitsPerBatch;
@@ -289,8 +289,8 @@ async function load() {
   $('ytDebugToast').checked          = yt.debugToast          === true;
   $('ytOnTheFly').checked            = yt.onTheFly            === true;  // v1.2.49
   // ytPreserveLineBreaks 已於 v1.2.38 移除（功能改為永遠開啟）
-  $('ytWindowSizeS').value           = yt.windowSizeS ?? 30;
-  $('ytLookaheadS').value            = yt.lookaheadS  ?? 10;
+  $('ytWindowSizeS').value           = yt.windowSizeS ?? DEFAULTS.ytSubtitle.windowSizeS;
+  $('ytLookaheadS').value            = yt.lookaheadS  ?? DEFAULTS.ytSubtitle.lookaheadS;
   $('ytTemperature').value           = yt.temperature  ?? 1;
   $('ytSystemPrompt').value          = yt.systemPrompt || DEFAULT_SUBTITLE_SYSTEM_PROMPT;
   // v1.2.39: 獨立模型 + 計價
@@ -1077,8 +1077,8 @@ async function _saveImpl() {
       onTheFly:           $('ytOnTheFly').checked,          // v1.2.49
       // preserveLineBreaks: 已移除 toggle，永遠 true（content-youtube.js 硬編碼）
       // v1.8.20: 改 parseUserNum——避免空字串走預設 + temperature 0 不被當 falsy + NaN ?? 1 = NaN 的陷阱
-      windowSizeS:  parseUserNum($('ytWindowSizeS').value, DEFAULTS.ytSubtitle.windowSizeS ?? 30),
-      lookaheadS:   parseUserNum($('ytLookaheadS').value, DEFAULTS.ytSubtitle.lookaheadS ?? 10),
+      windowSizeS:  parseUserNum($('ytWindowSizeS').value, DEFAULTS.ytSubtitle.windowSizeS),
+      lookaheadS:   parseUserNum($('ytLookaheadS').value, DEFAULTS.ytSubtitle.lookaheadS),
       temperature:  parseUserNum($('ytTemperature').value, DEFAULTS.ytSubtitle.temperature ?? 1),
       systemPrompt: $('ytSystemPrompt').value || DEFAULT_SUBTITLE_SYSTEM_PROMPT,
       // v1.2.39: 獨立模型 + 計價
